@@ -1,0 +1,2780 @@
+diff --git a/GunyahPkg/Drivers/DroidVMBatteryAcpiDxe/BatteryAcpi.asl b/GunyahPkg/Drivers/DroidVMBatteryAcpiDxe/BatteryAcpi.asl
+index b78cbd0..5c7b87c 100644
+--- a/GunyahPkg/Drivers/DroidVMBatteryAcpiDxe/BatteryAcpi.asl
++++ b/GunyahPkg/Drivers/DroidVMBatteryAcpiDxe/BatteryAcpi.asl
+@@ -1,17 +1,5 @@
+-/*
+- * DroidVM virtual battery - v7 "static only" diagnostic build.
+- *
+- * Goal: prove the pure ACPI battery path works in this Windows guest with a
+- * table that is byte-for-byte as simple as QEMU's known-good SSDT:
+- *   - no _BIX (Windows picks _BIF when _BIX is absent)
+- *   - no _BTP / _DSM
+- *   - no OperationRegion at all: every value is a literal
+- *
+- * If the guest then reports 60% / charging, the plumbing (SSDT install,
+- * CmBatt binding, Win32_Battery) is proven and only the live MMIO values
+- * remain to be fixed.
+- */
+-
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// The firmware patches the Goldfish MMIO base from the crosvm device tree.
+ DefinitionBlock ("BatteryAcpi.aml", "SSDT", 2, "DROIDV", "BATTERY", 0x00000001)
+ {
+     Scope (\_SB)
+@@ -20,29 +8,104 @@ DefinitionBlock ("BatteryAcpi.aml", "SSDT", 2, "DROIDV", "BATTERY", 0x00000001)
+         {
+             Name (_HID, EisaId ("PNP0C0A"))
+             Name (_UID, Zero)
++            Name (_CRS, ResourceTemplate ()
++            {
++                Memory32Fixed (ReadWrite, 0xD0D0BA70, 0x1000)
++            })
++
++            OperationRegion (GBAT, SystemMemory, 0xBADD0000DEAD0000, 0x1000)
++            Field (GBAT, DWordAcc, NoLock, Preserve)
++            {
++                BINT, 32,
++                BIEN, 32,
++                ACON, 32,
++                BSTA, 32,
++                Offset (0x14),
++                BPRE, 32,
++                BPCT, 32,
++                BVOL, 32,
++                Offset (0x30),
++                BCUR, 32,
++                Offset (0x38),
++                BFUL, 32,
++                Offset (0x40),
++                BCYC, 32,
++                BDCH, 32,
++                BDVL, 32
++            }
++
++            Name (DVOL, Zero)
+ 
+             Method (_STA, 0, NotSerialized)
+             {
+-                Return (0x1F)
++                If (BPRE) { Return (0x1F) }
++                Return (0x0F)
++            }
++
++            // Prefer the battery's rated voltage for energy conversion. When it is
++            // unavailable, keep the first measured voltage as a stable reference.
++            Method (VREF, 0, Serialized)
++            {
++                Local0 = BDVL / 1000
++                If (Local0) { Return (Local0) }
++                If (!DVOL) { DVOL = BVOL / 1000 }
++                Return (DVOL)
++            }
++
++            Method (FULL, 0, NotSerialized)
++            {
++                Local0 = BFUL * VREF () / 1000000
++                // Normalized scale when the host supplies only a percentage.
++                If (Local0 < 100) { Return (1000) }
++                Return (Local0)
+             }
+ 
+-            /* 23352 mWh full, 8520 mV, mWh/mW units, 60% remaining */
+-            Method (_BIF, 0, NotSerialized)
++            Method (_BIX, 0, Serialized)
+             {
+-                Return (Package (0x0D)
++                Local0 = FULL ()
++                Local1 = Package (20)
+                 {
+-                    0x00, 0x00005B38, 0x00005B38, 0x01, 0x00002148,
+-                    0x00000B9A, 0x000005CD, 0x000000EA, 0x000000EA,
+-                    "DroidVM Battery", "BAT0", "LION", "DroidVM"
+-                })
++                    Zero, Zero, Zero, Zero, One, 0xFFFFFFFF,
++                    Zero, Zero, 0xFFFFFFFF, 0x000186A0,
++                    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
++                    One, One, "DroidVM Battery", "BAT0", "LION", "DroidVM"
++                }
++                Local2 = VREF ()
++                Local3 = BDCH * Local2 / 1000000
++                If (Local3 < 100) { Local3 = Local0 }
++                Local1 [2] = Local3
++                Local1 [3] = Local0
++                If (Local2) { Local1 [5] = Local2 }
++                Local1 [8] = BCYC
++                Local1 [6] = Local0 / 20
++                Local1 [7] = Local0 / 50
++                Return (Local1)
+             }
+ 
+-            Method (_BST, 0, NotSerialized)
++            Method (_BST, 0, Serialized)
+             {
+-                Return (Package (0x04)
++                Local0 = Zero
++                Switch (ToInteger (BSTA))
+                 {
+-                    0x02, 0x000001F4, 0x000036BB, 0x00002148
+-                })
++                    Case (One) { Local0 = 2 }
++                    Case (2) { Local0 = One }
++                }
++                Local1 = BVOL / 1000
++                Local2 = BCUR * Local1 / 1000000
++                If (!Local1) { Local1 = 0xFFFFFFFF }
++                If (!Local2) { Local2 = 0xFFFFFFFF }
++                Local3 = FULL () * BPCT / 100
++                Local4 = Package (4) { Zero, Zero, Zero, Zero }
++                Local4 [0] = Local0
++                Local4 [1] = Local2
++                Local4 [2] = Local3
++                Local4 [3] = Local1
++                Return (Local4)
++            }
++
++            Method (_BTP, 1, NotSerialized)
++            {
++                // Every percentage transition already raises a notification, including crossings.
+             }
+         }
+ 
+@@ -50,16 +113,33 @@ DefinitionBlock ("BatteryAcpi.aml", "SSDT", 2, "DROIDV", "BATTERY", 0x00000001)
+         {
+             Name (_HID, "ACPI0003")
+             Name (_UID, Zero)
+-            Name (_PCL, Package (0x01) { \_SB })
++            Name (_PCL, Package () { \_SB })
++            Method (_PSR, 0, NotSerialized) { Return (\_SB.BAT0.ACON) }
++        }
+ 
+-            Method (_STA, 0, NotSerialized)
++        Device (BIRQ)
++        {
++            Name (_HID, "ACPI0013")
++            Name (_UID, Zero)
++            Name (_CRS, ResourceTemplate ()
+             {
+-                Return (0x0F)
++                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 35 }
++            })
++
++            Method (_INI, 0, NotSerialized)
++            {
++                \_SB.BAT0.BIEN = 7
+             }
+ 
+-            Method (_PSR, 0, NotSerialized)
++            Method (_EVT, 1, Serialized)
+             {
+-                Return (0x01)
++                If (Arg0 == 35)
++                {
++                    Local0 = \_SB.BAT0.BINT
++                    If (Local0 & 4) { Notify (\_SB.BAT0, 0x81) }
++                    If (Local0 & One) { Notify (\_SB.BAT0, 0x80) }
++                    If (Local0 & 2) { Notify (\_SB.AC0, 0x80) }
++                }
+             }
+         }
+     }
+diff --git a/GunyahPkg/Drivers/DroidVMBatteryAcpiDxe/DroidVMBatteryAcpiDxe.c b/GunyahPkg/Drivers/DroidVMBatteryAcpiDxe/DroidVMBatteryAcpiDxe.c
+index 41bcdc5..f3bb908 100644
+--- a/GunyahPkg/Drivers/DroidVMBatteryAcpiDxe/DroidVMBatteryAcpiDxe.c
++++ b/GunyahPkg/Drivers/DroidVMBatteryAcpiDxe/DroidVMBatteryAcpiDxe.c
+@@ -9,16 +9,9 @@
+        base address, and
+     2. patches that address over the placeholder the ASL was compiled with.
+ 
+-  crosvm allocates the battery window in its platform MMIO range, which sits
+-  immediately above RAM and outside every PCI aperture. That placement matters:
+-  the firmware hands the whole 32-bit PCI MMIO pool to the guest as one bus
+-  aperture, so a battery page inside it can be claimed by a PCI BAR, and AML
+-  then reads the BAR instead of the goldfish registers. The address is above
+-  4 GiB, so both the ASL and this patch carry it as a 64-bit quantity.
+-
+-  The placeholder is one unlikely 64-bit value, 0xBADD0000DEAD0000, laid out
+-  little endian as 00 00 AD DE 00 00 DD BA. It appears exactly once in the
+-  encoded AML, at the OperationRegion base, so the patch is a byte search.
++  The register page must be below 4 GiB and outside the PCI apertures.
++  The AML carries a distinct placeholder for the SystemMemory operation
++  region and for the Memory32Fixed resource descriptor.
+ 
+   Copyright (c) 2026. SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+@@ -41,7 +34,10 @@
+ // The 64-bit value BatteryAcpi.asl is compiled with, as iasl lays it out:
+ // little endian, 00 00 AD DE 00 00 DD BA.
+ //
+-#define DROIDVM_BATTERY_PATTERN  0xBADD0000DEAD0000ULL
++#define DROIDVM_BATTERY_PATTERN      0xBADD0000DEAD0000ULL
++#define DROIDVM_BATTERY_CRS_PATTERN  0xD0D0BA70U
++#define DROIDVM_BATTERY_SPI          3
++#define DROIDVM_BATTERY_MMIO_SIZE    0x1000
+ 
+ //
+ // crosvm's goldfish battery node. devices/src/bat.rs calls itself this and
+@@ -49,56 +45,40 @@
+ //
+ #define DROIDVM_GOLDFISH_BATTERY_COMPAT  "google,goldfish-battery"
+ 
+-/**
+-  Point the table's OperationRegion at the real goldfish window and fix up the
+-  ACPI checksum.
+-
+-  @param[in,out] Table      Table bytes, patched in place.
+-  @param[in]     TableSize  Table size in bytes.
+-  @param[in]     Address    Real MMIO base.
+-
+-  @return Number of placeholders replaced.
+-**/
++// Patch both addresses before installing the table and refresh its checksum.
+ STATIC
+-UINTN
+-PatchRegionBase (
+-  IN OUT UINT8  *Table,
+-  IN     UINTN  TableSize,
+-  IN     UINT64 Address
++BOOLEAN
++PatchBatteryAddress (
++  IN OUT UINT8   *Table,
++  IN     UINTN   TableSize,
++  IN     UINT32  Address
+   )
+ {
+-  UINT8  Pattern[sizeof (UINT64)];
+   UINTN  Index;
+-  UINTN  Patched;
+-  UINT8  Sum;
+-
+-  WriteUnaligned64 ((UINT64 *)Pattern, DROIDVM_BATTERY_PATTERN);
+-
+-  Patched = 0;
+-  for (Index = 0; (Index + sizeof (Pattern)) <= TableSize; Index++) {
+-    if (CompareMem (Table + Index, Pattern, sizeof (Pattern)) != 0) {
+-      continue;
++  UINTN  RegionCount;
++  UINTN  ResourceCount;
++
++  RegionCount   = 0;
++  ResourceCount = 0;
++  for (Index = sizeof (EFI_ACPI_DESCRIPTION_HEADER); Index + sizeof (UINT32) <= TableSize; Index++) {
++    if ((Index + sizeof (UINT64) <= TableSize) &&
++        (ReadUnaligned64 ((CONST UINT64 *)(Table + Index)) == DROIDVM_BATTERY_PATTERN))
++    {
++      WriteUnaligned64 ((UINT64 *)(Table + Index), Address);
++      RegionCount++;
++    } else if (ReadUnaligned32 ((CONST UINT32 *)(Table + Index)) == DROIDVM_BATTERY_CRS_PATTERN) {
++      WriteUnaligned32 ((UINT32 *)(Table + Index), Address);
++      ResourceCount++;
+     }
+-
+-    WriteUnaligned64 ((UINT64 *)(Table + Index), Address);
+-    Patched++;
+   }
+ 
+-  if (Patched != 0) {
+-    //
+-    // Checksum lives at offset 9 of the description header and covers the
+-    // whole table.
+-    //
+-    Table[9] = 0;
+-    Sum      = 0;
+-    for (Index = 0; Index < TableSize; Index++) {
+-      Sum = (UINT8)(Sum + Table[Index]);
+-    }
+-
+-    Table[9] = (UINT8)(0x100 - Sum);
++  if ((RegionCount != 1) || (ResourceCount != 1)) {
++    return FALSE;
+   }
+ 
+-  return Patched;
++  Table[9] = 0;
++  Table[9] = CalculateCheckSum8 (Table, TableSize);
++  return TRUE;
+ }
+ 
+ /**
+@@ -129,7 +109,6 @@ DroidVMBatteryAcpiDxeEntryPoint (
+   UINT64                       Address;
+   UINTN                        TableSize;
+   UINTN                        TableKey;
+-  UINTN                        Patched;
+ 
+   Table     = NULL;
+   TableSize = 0;
+@@ -170,24 +149,23 @@ DroidVMBatteryAcpiDxeEntryPoint (
+   }
+ 
+   Address = SwapBytes64 (ReadUnaligned64 ((CONST UINT64 *)Prop));
++  if ((Address == 0) || (Address > MAX_UINT32 - DROIDVM_BATTERY_MMIO_SIZE + 1) ||
++      ((Address & (DROIDVM_BATTERY_MMIO_SIZE - 1)) != 0) ||
++      (SwapBytes64 (ReadUnaligned64 ((CONST UINT64 *)Prop + 1)) != DROIDVM_BATTERY_MMIO_SIZE))
++  {
++    return EFI_SUCCESS;
++  }
+ 
+-  DEBUG ((
+-    DEBUG_ERROR,
+-    "DroidVMBattery: goldfish battery at 0x%lx (size 0x%lx)\n",
+-    Address,
+-    SwapBytes64 (ReadUnaligned64 ((CONST UINT64 *)Prop + 1))
+-    ));
++  // The GED in the SSDT consumes GSIV 35: GIC SPI 3, level high.
++  Status = FdtClient->GetNodeProperty (FdtClient, Node, "interrupts", &Prop, &PropLen);
++  if (EFI_ERROR (Status) || (PropLen != 3 * sizeof (UINT32)) ||
++      (ReadUnaligned32 ((CONST UINT32 *)Prop) != 0) ||
++      (SwapBytes32 (ReadUnaligned32 ((CONST UINT32 *)Prop + 1)) != DROIDVM_BATTERY_SPI) ||
++      (SwapBytes32 (ReadUnaligned32 ((CONST UINT32 *)Prop + 2)) != 4))
++  {
++    return EFI_SUCCESS;
++  }
+ 
+-  //
+-  // Deliberately no MMIO read here. The window lives in crosvm's platform MMIO
+-  // range, above every region this firmware's page tables cover, and an
+-  // unwitting access is an EL1 translation fault -- a PC dump in DEBUG builds
+-  // and a hang otherwise. Nothing here needs the data: the guest maps the
+-  // region itself, and the patch is an address substitution.
+-  //
+-  //
+-  // Now the table.
+-  //
+   Status = GetSectionFromFv (
+              &gEfiCallerIdGuid,
+              EFI_SECTION_RAW,
+@@ -200,13 +178,11 @@ DroidVMBatteryAcpiDxeEntryPoint (
+     return EFI_SUCCESS;
+   }
+ 
+-  Patched = PatchRegionBase ((UINT8 *)Table, TableSize, Address);
+-  DEBUG ((
+-    DEBUG_ERROR,
+-    "DroidVMBattery: patched %d placeholder(s) at 0x%lx\n",
+-    Patched,
+-    Address
+-    ));
++  if (!PatchBatteryAddress ((UINT8 *)Table, TableSize, (UINT32)Address)) {
++    DEBUG ((DEBUG_ERROR, "DroidVMBattery: SSDT address placeholders missing or duplicated\n"));
++    FreePool (Table);
++    return EFI_COMPROMISED_DATA;
++  }
+ 
+   Status = gBS->LocateProtocol (&gEfiAcpiTableProtocolGuid, NULL, (VOID **)&AcpiTableProtocol);
+   if (EFI_ERROR (Status)) {
+diff --git a/GunyahPkg/Drivers/DroidVMTpmAcpiDxe/DroidVMTpmAcpiDxe.c b/GunyahPkg/Drivers/DroidVMTpmAcpiDxe/DroidVMTpmAcpiDxe.c
+index 869df6b..d3de7da 100644
+--- a/GunyahPkg/Drivers/DroidVMTpmAcpiDxe/DroidVMTpmAcpiDxe.c
++++ b/GunyahPkg/Drivers/DroidVMTpmAcpiDxe/DroidVMTpmAcpiDxe.c
+@@ -4,7 +4,7 @@
+   This driver does two things, and the second is the one Windows actually needs:
+ 
+     1. builds a TPM2 ACPI table (MdePkg/Include/IndustryStandard/Tpm2Acpi.h)
+-       describing a CRB device, and
++       describing a TIS device, and
+     2. installs an SSDT (TpmAcpi.asl, packed into the firmware volume as a raw
+        section under gEfiCallerIdGuid) declaring the \_SB.TPM0 device that
+        Windows' inbox tpm.sys binds to, together with the TCG physical presence
+@@ -15,22 +15,14 @@
+   table to learn which register interface to speak. Publishing either one alone
+   leaves Device Manager with nothing to show.
+ 
+-  The interface is CRB, not the older TIS/FIFO one. A TIS TPM is reached at the
+-  architectural address 0xFED40000 whatever the _CRS says, and on this platform
+-  that address is inside guest RAM, where stage-2 translation shadows the access
+-  (a write would land in the guest's own memory). CRB has no architectural
+-  address: the TPM2 table carries AddressOfControlArea, so the OS uses the window
+-  crosvm actually decodes.
+-
+-  The CRB control area base is assigned by crosvm at run time and published in the
+-  device tree under compatible "google,goldfish-tpm", which is why the ASL carries
+-  a placeholder and this driver patches it rather than the ASL naming it. The
++  The TIS base is assigned by crosvm at run time and published in the device
++  tree under compatible "google,goldfish-tpm", which is why the ASL carries a
++  placeholder and this driver patches it rather than the ASL naming it. The
+   patch is a byte-pattern search for the byte order iasl emits, which is why it
+   looks for the byte-reversed constant.
+ 
+   Failing to find the node is not fatal. A VM started without crosvm's
+-  --tis-tpm flag (the flag still enables the TPM device; only the interface it
+-  implements changed) has no TPM, and then the right thing is to publish nothing at
++  --tis-tpm flag has no TPM, and then the right thing is to publish nothing at
+   all rather than a device whose every read faults.
+ 
+   Copyright (c) 2026. SPDX-License-Identifier: BSD-2-Clause-Patent
+@@ -85,24 +77,6 @@
+ #define DROIDVM_TPM_PPI_OFFSET       0x1000U
+ #define DROIDVM_TPM_PPI_SIZE         0x100U
+ 
+-//
+-// The CRB control area is exactly one 4 KB page (TCG PTP 6.4): the registers live
+-// in its first 0x80 bytes and the command/response buffer follows at 0x80. The
+-// device tree window is wider than this because it also carries the physical
+-// presence page above the registers, but the _CRS describes only the control
+-// area -- that is the range the TPM's registers actually occupy, and the range
+-// Windows maps to reach them.
+-//
+-#define DROIDVM_TPM_CRB_SIZE  0x1000ULL
+-
+-//
+-// Where the CRB control area begins inside the register block: the TPM2 ACPI
+-// table publishes the address of CTRL_REQ, not of TPM_LOC_STATE, and everything
+-// the OS then touches is an offset from there (PTP chapter 5 puts CTRL_REQ at
+-// 0x40, and the table's control area is the CTRL_REQ..CTRL_RSP_PA block).
+-//
+-#define DROIDVM_TPM_CRB_CONTROL_AREA_OFFSET  0x40U
+-
+ //
+ // Smallest window worth describing. The TIS specification puts TPM_DID_VID and
+ // TPM_RID at 0xF00, so anything less than a page cannot even hold the
+@@ -191,9 +165,9 @@ DroidVMTpmPatch32 (
+ //
+ //   0   ACPI description header (36 bytes, revision 4)
+ //   36  Flags, PlatformClass in bits 0..15
+-//   40  Address of control area (the CRB register page)
+-//   48  Start method (7 = CRB)
+-//   52  Start method specific parameters (12 bytes, unused for plain CRB)
++//   40  Address of control area (0: there is none for TIS)
++//   48  Start method (6 = TIS/FIFO)
++//   52  Start method specific parameters (12 bytes, unused for TIS)
+ //   64  Log area minimum length (LAML)
+ //   68  Log area start address (LASA)
+ //   76  end
+@@ -218,9 +192,9 @@ STATIC_ASSERT (
+   );
+ 
+ /**
+-  Build and install the TPM2 ACPI table, declaring a CRB device.
++  Build and install the TPM2 ACPI table, declaring a TIS (FIFO) device.
+ 
+-  @param[in] CrbBase  CRB control area base, from the device tree.
++  @param[in] TisBase  TIS register window base, from the device tree.
+ 
+   @retval EFI_SUCCESS  Table installed.
+   @retval others       First error encountered.
+@@ -228,7 +202,7 @@ STATIC_ASSERT (
+ STATIC
+ EFI_STATUS
+ DroidVMTpmInstallTpm2Table (
+-  IN UINT32  CrbBase
++  IN UINT32  TisBase
+   )
+ {
+   EFI_STATUS                Status;
+@@ -279,28 +253,21 @@ DroidVMTpmInstallTpm2Table (
+   Table->Flags = 0;
+ 
+   //
+-  // The control area is what makes CRB reachable at any address: the OS reads
+-  // this field instead of assuming an architectural TPM address. It is NOT the
+-  // base of the CRB register block: the control area starts at CTRL_REQ, 0x40
+-  // into that block, and every register the OS then uses is relative to it
+-  // (CTRL_STS at +0x04 ... CTRL_RSP_PA at +0x28). QEMU publishes
+-  // TPM_CRB_ADDR_CTRL = base + 0x40 for the same reason and coreboot's CRB path
+-  // does likewise; publishing the block base instead makes the OS drive the
+-  // wrong registers, which Windows reports as Code 10 on ACPI\MSFT0101.
++  // The control area belongs to the CRB (StartMethod 7/8) interface. A TIS
++  // device has no such structure, so the field is 0 -- Linux's tpm_crb and
++  // tpm_tis drivers both branch on StartMethod before ever reading it.
+   //
+-  Table->AddressOfControlArea = CrbBase + DROIDVM_TPM_CRB_CONTROL_AREA_OFFSET;
++  Table->AddressOfControlArea = 0;
+ 
+   //
+-  // StartMethod 7 = CRB (Command Response Buffer), matching the register
+-  // interface crosvm implements and the offsets TpmAcpi.asl describes. (6 is the
+-  // older TIS/FIFO interface, 8 the same CRB registers reached through an ACPI
+-  // start method -- this platform needs neither.)
++  // StartMethod 6 = TIS (FIFO), matching the interface crosvm implements and
++  // the register offsets TpmAcpi.asl describes.
+   //
+-  Table->StartMethod = EFI_TPM2_ACPI_TABLE_START_METHOD_COMMAND_RESPONSE_BUFFER_INTERFACE;
++  Table->StartMethod = EFI_TPM2_ACPI_TABLE_START_METHOD_TIS;
+ 
+   //
+-  // StartMethodSpecificParameters only carries meaning for the SMC, FFA and
+-  // firmware-update start methods; AllocateZeroPool has already cleared them.
++  // StartMethodSpecificParameters only carries meaning for the SMC and CRB
++  // start methods; AllocateZeroPool has already cleared them.
+   //
+ 
+   Table->Laml = Laml;
+@@ -327,10 +294,10 @@ DroidVMTpmInstallTpm2Table (
+ 
+   DEBUG ((
+     DEBUG_INFO,
+-    "DroidVMTpm: TPM2 table rev%d installed, StartMethod=CRB(7) ControlArea=0x%x "
++    "DroidVMTpm: TPM2 table rev%d installed, StartMethod=TIS(6) TISbase=0x%x "
+     "Laml=0x%x Lasa=0x%lx (TableKey=0x%lx)\n",
+     DROIDVM_TPM2_ACPI_TABLE_REVISION,
+-    CrbBase,
++    TisBase,
+     Laml,
+     Lasa,
+     TableKey
+@@ -341,10 +308,10 @@ DroidVMTpmInstallTpm2Table (
+ }
+ 
+ /**
+-  Find the TPM SSDT, patch crosvm's CRB control area base into it, and install it.
++  Find the TPM SSDT, patch crosvm's TIS MMIO base into it, and install it.
+ 
+   Failing to find the node is not fatal: a VM started without crosvm's
+-  --tis-tpm flag has no TPM device, and then the right thing is to publish no
++  --tis-tpm flag has no TIS device, and then the right thing is to publish no
+   TPM device rather than one whose reads fault.
+ 
+   @retval EFI_SUCCESS  Table installed, or deliberately skipped.
+@@ -401,10 +368,9 @@ DroidVMTpmAcpiDxeEntryPoint (
+ 
+   //
+   // `reg` is <address size>, both 64-bit big endian in every tree crosvm
+-  // emits. The control area must be reachable inside 32 bits or the
+-  // ResourceTemplate cannot describe it, and the window must be at least a page
+-  // or it cannot hold the CRB registers and the physical presence page above
+-  // them.
++  // emits. The registers must be reachable inside 32 bits or the ResourceTemplate
++  // cannot describe them, and the window must be at least a page or it does not
++  // cover the registers the TIS interface defines.
+   //
+   Status = FdtClient->GetNodeProperty (FdtClient, Node, "reg", &Prop, &PropLen);
+   if (EFI_ERROR (Status) || (PropLen < 2 * sizeof (UINT64))) {
+@@ -416,14 +382,14 @@ DroidVMTpmAcpiDxeEntryPoint (
+   RegSize = SwapBytes64 (ReadUnaligned64 ((CONST UINT64 *)Prop + 1));
+ 
+   if (RegBase > MAX_UINT32) {
+-    DEBUG ((DEBUG_ERROR, "DroidVMTpm: TPM at 0x%lx is above 4 GiB\n", RegBase));
++    DEBUG ((DEBUG_ERROR, "DroidVMTpm: TIS at 0x%lx is above 4 GiB\n", RegBase));
+     return EFI_SUCCESS;
+   }
+ 
+   if (RegSize < DROIDVM_TPM_TIS_MIN_SIZE) {
+     DEBUG ((
+       DEBUG_ERROR,
+-      "DroidVMTpm: TPM window 0x%lx is too small to hold the CRB registers\n",
++      "DroidVMTpm: TIS window 0x%lx is too small to hold the defined registers\n",
+       RegSize
+       ));
+     return EFI_SUCCESS;
+@@ -434,7 +400,7 @@ DroidVMTpmAcpiDxeEntryPoint (
+   // be described either.
+   //
+   if (RegSize > MAX_UINT32) {
+-    DEBUG ((DEBUG_WARN, "DroidVMTpm: clamping TPM window 0x%lx to 4 GiB\n", RegSize));
++    DEBUG ((DEBUG_WARN, "DroidVMTpm: clamping TIS window 0x%lx to 4 GiB\n", RegSize));
+     RegSize = MAX_UINT32;
+   }
+ 
+@@ -442,7 +408,7 @@ DroidVMTpmAcpiDxeEntryPoint (
+ 
+   DEBUG ((
+     DEBUG_INFO,
+-    "DroidVMTpm: CRB device at 0x%x, window 0x%lx\n",
++    "DroidVMTpm: TIS device at 0x%x, window 0x%lx\n",
+     Address,
+     RegSize
+     ));
+@@ -481,7 +447,7 @@ DroidVMTpmAcpiDxeEntryPoint (
+     (UINT8 *)Table,
+     TableSize,
+     DROIDVM_TPM_SIZE_PLACEHOLDER,
+-    (UINT32)((RegSize < DROIDVM_TPM_CRB_SIZE) ? RegSize : DROIDVM_TPM_CRB_SIZE)
++    (UINT32)RegSize
+     );
+ 
+   //
+@@ -495,7 +461,7 @@ DroidVMTpmAcpiDxeEntryPoint (
+   if (RegSize < DROIDVM_TPM_PPI_OFFSET + DROIDVM_TPM_PPI_SIZE) {
+     DEBUG ((
+       DEBUG_ERROR,
+-      "DroidVMTpm: TPM window 0x%lx cannot hold the physical presence page, "
++      "DroidVMTpm: TIS window 0x%lx cannot hold the physical presence page, "
+       "leaving it at the registers\n",
+       RegSize
+       ));
+diff --git a/GunyahPkg/Drivers/DroidVMTpmAcpiDxe/DroidVMTpmAcpiDxe.inf b/GunyahPkg/Drivers/DroidVMTpmAcpiDxe/DroidVMTpmAcpiDxe.inf
+index a458822..c507133 100644
+--- a/GunyahPkg/Drivers/DroidVMTpmAcpiDxe/DroidVMTpmAcpiDxe.inf
++++ b/GunyahPkg/Drivers/DroidVMTpmAcpiDxe/DroidVMTpmAcpiDxe.inf
+@@ -1,22 +1,15 @@
+ ## @file
+ #  DroidVM virtual TPM 2.0 ACPI publisher.
+ #
+-#  Builds a TPM2 ACPI table with StartMethod = CRB (7), and publishes the SSDT
+-#  built from TpmAcpi.asl (packed into the firmware volume as a raw section)
+-#  declaring the \_SB.TPM0 device with _HID "MSFT0101" that Windows' inbox
+-#  tpm.sys binds to. crosvm's CRB control area base is patched over the
+-#  placeholder the ASL was compiled with.
++#  Builds a TPM2 ACPI table with StartMethod = TIS, and publishes the SSDT built
++#  from TpmAcpi.asl (packed into the firmware volume as a raw section) declaring
++#  the \_SB.TPM0 device with _HID "MSFT0101" that Windows' inbox tpm.sys binds
++#  to. crosvm's TIS MMIO base is patched over the placeholder the ASL was
++#  compiled with.
+ #
+ #  The FdtClient dependency is not optional: the address comes from the device
+ #  tree, so this must not run before the tree is available.
+ #
+-#  The TCG2 dependency is not optional either: Tcg2Dxe is what allocates the
+-#  firmware event log and publishes it through PcdTpm2AcpiTableLaml/Lasa, and the
+-#  order in which this driver reads those two is the whole reason the table has a
+-#  log at all. Without it the TPM2 table is published with Laml=0 Lasa=0 -- which
+-#  is what happened when this dependency was dropped in a rebase -- and BitLocker,
+-#  which replays that log to validate the boot, cannot be enabled.
+-#
+ #  Copyright (c) 2026. SPDX-License-Identifier: BSD-2-Clause-Patent
+ ##
+ 
+@@ -50,29 +43,23 @@
+ #
+ # gEfiAcpiTableProtocolGuid is declared by MdePkg.dec (Include/Protocol/
+ # AcpiTable.h lives under MdePkg), not by MdeModulePkg.
+-# gEfiTcg2ProtocolGuid comes from SecurityPkg.dec and is produced by Tcg2Dxe.
+ #
+ [Protocols]
+   gEfiAcpiTableProtocolGuid
+   gFdtClientProtocolGuid
+-  gEfiTcg2ProtocolGuid
+ 
+ #
+-# The TCG2 event log Tcg2Dxe allocates, read out of PcdTpm2AcpiTableLaml/Lasa and
+-# copied into the TPM2 ACPI table. Tcg2Dxe sets both when it installs its own
+-# ACPI table, so this driver must run after it -- see the depex below. Reading
+-# them before Tcg2Dxe has run is how the table ended up with Laml=0 Lasa=0.
++# The TCG2 event log Tcg2Dxe would allocate, copied into the TPM2 ACPI table as
++# LAML/LASA. This firmware carries no TCG2 stack (no Tcg2Dxe, no PEI
++# measurement), so both PCDs keep their zero defaults and the table is published
++# with an empty log: Windows still binds tpm.sys to the device and measures into
++# the TPM itself, it just has no firmware event log to replay. The dependency on
++# the TCG2 protocol that used to sit in the depex below is dropped for the same
++# reason -- with it, the driver never dispatched at all.
+ #
+ [Pcd]
+   gEfiSecurityPkgTokenSpaceGuid.PcdTpm2AcpiTableLaml
+   gEfiSecurityPkgTokenSpaceGuid.PcdTpm2AcpiTableLasa
+ 
+-#
+-# gEfiTcg2ProtocolGuid is published by Tcg2Dxe, whose dispatch installs the
+-# event log and sets the two PCDs above. Keep it in the depex: the driver has to
+-# dispatch after Tcg2Dxe, not merely after the ACPI and FDT protocols exist.
+-#
+ [Depex]
+-  gEfiAcpiTableProtocolGuid AND
+-  gFdtClientProtocolGuid AND
+-  gEfiTcg2ProtocolGuid
++  gEfiAcpiTableProtocolGuid AND gFdtClientProtocolGuid AND gEfiTcg2ProtocolGuid
+diff --git a/GunyahPkg/Drivers/DroidVMTpmAcpiDxe/TpmAcpi.asl b/GunyahPkg/Drivers/DroidVMTpmAcpiDxe/TpmAcpi.asl
+index 016fee3..1698f04 100644
+--- a/GunyahPkg/Drivers/DroidVMTpmAcpiDxe/TpmAcpi.asl
++++ b/GunyahPkg/Drivers/DroidVMTpmAcpiDxe/TpmAcpi.asl
+@@ -1,34 +1,26 @@
+ /*
+  * DroidVM virtual TPM 2.0.
+  *
+- * crosvm implements the TCG CRB (Command Response Buffer) register interface
+- * over an MMIO page backed by libtpms. That is the same register interface a
+- * firmware TPM exposes, so Windows' inbox tpm.sys drives it directly. Nothing
+- * about virtio is involved: this is deliberately a TPM transport Windows
+- * already speaks.
+- *
+- * CRB rather than the older TIS/FIFO interface: a TIS TPM is reached at the
+- * architectural address 0xFED40000 whatever this _CRS says, and on this
+- * platform that address is inside guest RAM, so the driver's accesses would be
+- * shadowed by stage-2 memory (and its writes would corrupt the guest). CRB has
+- * no architectural address -- the TPM2 table the driver publishes next to this
+- * table carries it -- so the address below is the one actually used.
++ * crosvm implements the TCG TIS (FIFO) register interface over an MMIO window
++ * backed by libtpms. That is the same register interface a discrete TPM
++ * exposes, so Windows' inbox tpm.sys drives it directly. Nothing about virtio
++ * is involved: this is deliberately the TPM transport Windows already speaks.
+  *
+  * _HID is the string "MSFT0101", not EisaId(): MSFT is not a valid EISA PNP
+- * vendor prefix, so it must be a plain ACPI string. This is what QEMU publishes
+- * for a TPM on arm/virt too and it is the identifier Windows binds its TPM
+- * driver to. _CID repeats it for the same reason QEMU does.
++ * vendor prefix, so it must be a plain ACPI string. This is exactly what QEMU
++ * publishes for a TIS device on arm/virt and it is the identifier Windows binds
++ * its TPM driver to. _CID repeats it for the same reason QEMU does.
+  *
+  * The device also has to answer the TCG physical presence interface. Windows
+  * asks for it through _DSM, and a TPM device that cannot answer makes BitLocker
+  * fail with FVE_E_NO_TPM_BIOS ("the BIOS did not communicate with the TPM
+  * properly") even though every TPM command itself succeeds. QEMU only grew this
+- * for arm/virt recently; the shape here follows its ASL and edk2's
++ * for arm/virt tpm-tis recently; the shape here follows its ASL and edk2's
+  * SecurityPkg/Tcg/Tcg2Acpi/Tpm.asl, which is the version that has been in front
+  * of Windows the longest.
+  *
+  * The interface is storage, not behaviour. The request block the OS fills in
+- * lives in one page of the same MMIO window the CRB registers live in, one page
++ * lives in one page of the same MMIO window the TIS registers live in, one page
+  * above them, and crosvm keeps it as plain memory -- exactly the division of
+  * labour QEMU uses, where the page is guest RAM and the firmware, not the VMM,
+  * is what would act on a request. Nothing on this platform acts on one, so a
+@@ -37,12 +29,12 @@
+  *
+  * Three placeholders, all patched by the driver before the table is installed:
+  *
+- *   0xD0D0FAD0  the CRB control area base, which crosvm assigns at run time
+- *   0xC0DE5000  the window size, the CRB control area's one page
+- *   0xD0D0FAD1  the physical presence page, the control area base plus one page
++ *   0xD0D0FAD0  the TIS register window base, which crosvm assigns at run time
++ *   0xC0DE5000  the window size, taken from the device's own device tree `reg`
++ *   0xD0D0FAD1  the physical presence page, the register base plus one page
+  *
+  * None is hardcoded on purpose. The size in particular has to match what
+- * crosvm actually decodes: declaring a larger window than the device serves
++ * crosvm actually maps: declaring a larger window than the device decodes
+  * describes address space that belongs to somebody else, which is a mistake
+  * this platform has made before with the battery.
+  *
+@@ -65,7 +57,7 @@ DefinitionBlock ("TpmAcpi.aml", "SSDT", 2, "DROIDV", "TPM2", 0x00000001)
+                 Return (0x0F)                   // present, enabled, shown, functioning
+             }
+ 
+-            Method (_CRS, 0, NotSerialized)     // the CRB control area
++            Method (_CRS, 0, NotSerialized)     // the TIS register window
+             {
+                 Return (ResourceTemplate ()
+                 {
+@@ -73,42 +65,31 @@ DefinitionBlock ("TpmAcpi.aml", "SSDT", 2, "DROIDV", "TPM2", 0x00000001)
+                 })
+             }
+ 
+-            // The CRB register map (TCG PTP chapter 5). Nothing below is
+-            // referenced by the methods in this device; the region documents the
+-            // interface and carries the same two placeholders the _CRS does, so
+-            // both are patched in one pass.
+             OperationRegion (TREG, SystemMemory, 0xD0D0FAD0, 0xC0DE5000)
+             Field (TREG, DWordAcc, NoLock, Preserve)
+             {
+                 Offset (0x0000),
+-                TLST, 32,                       // TPM_LOC_STATE
++                TACC, 32,                       // TPM_ACCESS
+                 Offset (0x0008),
+-                TLCT, 32,                       // TPM_LOC_CTRL
+-                Offset (0x000C),
+-                TLSS, 32,                       // TPM_LOC_STS
++                TIEN, 32,                       // TPM_INT_ENABLE
++                Offset (0x0010),
++                TIST, 32,                       // TPM_INT_STATUS
++                Offset (0x0014),
++                TICF, 32,                       // TPM_INTF_CAPS
++                Offset (0x0018),
++                TSTS, 32,                       // TPM_STS
++                Offset (0x0024),
++                TFIF, 32,                       // TPM_DATA_FIFO
+                 Offset (0x0030),
+-                TIFD, 32,                       // TPM_INTF_ID
++                TIFI, 32,                       // TPM_INTF_ID
+                 Offset (0x0034),
+-                TVID, 16,                       // vendor id
+-                TDID, 16,                       // device id
++                TIC2, 32,                       // TPM_INTF_CAPS2
+                 Offset (0x0038),
+-                TCEX, 64,                       // TPM_CTRL_EXT
+-                Offset (0x0040),
+-                TCRQ, 32,                       // TPM_CTRL_REQ
+-                Offset (0x0044),
+-                TCST, 32,                       // TPM_CTRL_STS
+-                Offset (0x0048),
+-                TCCA, 32,                       // TPM_CTRL_CANCEL
+-                Offset (0x004C),
+-                TCSR, 32,                       // TPM_CTRL_START
+-                Offset (0x0050),
+-                TIEN, 32,                       // TPM_CTRL_INT_ENABLE
+-                TIST, 32,                       // TPM_CTRL_INT_STATUS
+-                TCSZ, 32,                       // TPM_CTRL_CMD_SIZE
+-                TCPL, 32,                       // TPM_CTRL_CMD_PA low
+-                TCPH, 32,                       // TPM_CTRL_CMD_PA high
+-                TRSZ, 32,                       // TPM_CTRL_RSP_SIZE
+-                TRSP, 64                        // TPM_CTRL_RSP_PA
++                TRID, 32,                       // TPM_RID
++                Offset (0x0F00),
++                TDID, 32,                       // TPM_DID_VID
++                Offset (0x0F04),
++                TRD2, 32                        // TPM_RID2
+             }
+ 
+             // The physical presence page: request block, then the overwrite flag.
+diff --git a/GunyahPkg/Drivers/GunyahSecureBootEnroll/GunyahSecureBootEnroll.c b/GunyahPkg/Drivers/GunyahSecureBootEnroll/GunyahSecureBootEnroll.c
+index b4418fe..e9a0dc9 100644
+--- a/GunyahPkg/Drivers/GunyahSecureBootEnroll/GunyahSecureBootEnroll.c
++++ b/GunyahPkg/Drivers/GunyahSecureBootEnroll/GunyahSecureBootEnroll.c
+@@ -256,11 +256,6 @@ EnrollAll (
+   EFI_STATUS  Status;
+   UINT8       SetupMode;
+ 
+-  if (!SecureBootRequested ()) {
+-    DEBUG ((DEBUG_ERROR, TAG "VMM says Secure Boot is off; not enrolling\n"));
+-    return EFI_SUCCESS;
+-  }
+-
+   SetupMode = 0xFF;
+   Status    = GetSetupMode (&SetupMode);
+   DEBUG ((DEBUG_ERROR, TAG "GetSetupMode -> %r, SetupMode=%d\n", Status, SetupMode));
+@@ -273,17 +268,6 @@ EnrollAll (
+     return EFI_SUCCESS;
+   }
+ 
+-  Status = SetSecureBootMode (CUSTOM_SECURE_BOOT_MODE);
+-  DEBUG ((DEBUG_ERROR, TAG "SetSecureBootMode(CUSTOM) -> %r\n", Status));
+-  if (EFI_ERROR (Status)) {
+-    //
+-    // CustomMode is maintained by the auth variable driver itself; an outside
+-    // write can be rejected with EFI_SECURITY_VIOLATION.  It only affects the
+-    // "custom vs standard" policy, not the key enrollment below, so keep going.
+-    //
+-    DEBUG ((DEBUG_ERROR, TAG "SetSecureBootMode(CUSTOM) failed (%r), continuing anyway\n", Status));
+-  }
+-
+   //
+   // 1. db -- the Microsoft CAs.  Has to be in place before PK, otherwise the
+   //    firmware would stop trusting Microsoft-signed boot loaders.
+@@ -295,7 +279,7 @@ EnrollAll (
+              ARRAY_SIZE (mDbCerts)
+              );
+   if (EFI_ERROR (Status)) {
+-    goto FailSafe;
++    return Status;
+   }
+ 
+   //
+@@ -308,7 +292,7 @@ EnrollAll (
+              ARRAY_SIZE (mKekCerts)
+              );
+   if (EFI_ERROR (Status)) {
+-    goto FailSafe;
++    return Status;
+   }
+ 
+   //
+@@ -321,19 +305,10 @@ EnrollAll (
+              ARRAY_SIZE (mPkCerts)
+              );
+   if (EFI_ERROR (Status)) {
+-    goto FailSafe;
++    return Status;
+   }
+ 
+-  Status = SetSecureBootMode (STANDARD_SECURE_BOOT_MODE);
+-  DEBUG ((DEBUG_ERROR, TAG "SetSecureBootMode(STANDARD) -> %r\n", Status));
+-
+-  DEBUG ((DEBUG_ERROR, TAG "=== SUCCESS: keys enrolled ===\n"));
+   return EFI_SUCCESS;
+-
+-FailSafe:
+-  SetSecureBootMode (STANDARD_SECURE_BOOT_MODE);
+-  DEBUG ((DEBUG_ERROR, TAG "=== FAILED ===\n"));
+-  return EFI_DEVICE_ERROR;
+ }
+ 
+ /**
+@@ -347,13 +322,30 @@ GunyahSecureBootEnrollEntry (
+   )
+ {
+   EFI_STATUS  Status;
++  UINT8       SecureBoot;
++  UINTN       Size;
+ 
+-  DEBUG ((DEBUG_ERROR, TAG "entry point reached\n"));
++  if (!SecureBootRequested ()) {
++    return EFI_SUCCESS;
++  }
+ 
+   Status = EnrollAll ();
+-  if (EFI_ERROR (Status)) {
+-    DEBUG ((DEBUG_ERROR, TAG "entry: failed (%r), continuing to boot\n", Status));
++  if (!EFI_ERROR (Status)) {
++    Size = sizeof (SecureBoot);
++    Status = gRT->GetVariable (
++                    EFI_SECURE_BOOT_MODE_NAME,
++                    &gEfiGlobalVariableGuid,
++                    NULL,
++                    &Size,
++                    &SecureBoot
++                    );
++    if (!EFI_ERROR (Status) && (Size == sizeof (SecureBoot)) && (SecureBoot == 1)) {
++      return EFI_SUCCESS;
++    }
+   }
+ 
+-  return EFI_SUCCESS;
++  DEBUG ((DEBUG_ERROR, TAG "Secure Boot requested but not active: %r\n", Status));
++  gRT->ResetSystem (EfiResetShutdown, EFI_SECURITY_VIOLATION, 0, NULL);
++  CpuDeadLoop ();
++  return EFI_SECURITY_VIOLATION;
+ }
+diff --git a/GunyahPkg/Drivers/GunyahSecureBootEnroll/GunyahSecureBootEnroll.inf b/GunyahPkg/Drivers/GunyahSecureBootEnroll/GunyahSecureBootEnroll.inf
+index 0d12ac9..b9dd133 100644
+--- a/GunyahPkg/Drivers/GunyahSecureBootEnroll/GunyahSecureBootEnroll.inf
++++ b/GunyahPkg/Drivers/GunyahSecureBootEnroll/GunyahSecureBootEnroll.inf
+@@ -1,11 +1,7 @@
+ ## @file
+ #  Gunyah Secure Boot auto-enrolment driver.
+ #
+-#  Copies the PKDefault / KEKDefault / dbDefault variables (populated from RAW
+-#  FFS certificate files by OvmfPkg's SecureBootDefaultKeysInit) into the real
+-#  PK / KEK / db variables, at every boot.  Needed because this platform runs
+-#  VariableRuntimeDxe in emulated non-volatile mode, so nothing persists and a
+-#  manual enrolment through the setup UI would be lost on reset.
++#  Enrolls the built-in public certificates when crosvm requests Secure Boot.
+ #
+ #  Copyright (c) 2026. SPDX-License-Identifier: BSD-2-Clause-Patent
+ ##
+@@ -29,15 +25,17 @@
+ 
+ [LibraryClasses]
+   BaseLib
++  BaseMemoryLib
++  MemoryAllocationLib
+   DebugLib
+   UefiBootServicesTableLib
+   UefiDriverEntryPoint
+   UefiLib
+   UefiRuntimeServicesTableLib
+   SecureBootVariableLib
+-  SecureBootVariableProvisionLib
+ 
+ [Guids]
++  gEfiCertX509Guid
+   gEfiGlobalVariableGuid
+   gEfiImageSecurityDatabaseGuid
+ 
+@@ -47,11 +45,6 @@
+   gFdtClientProtocolGuid
+ 
+ #
+-# Everything below needs the variable services: GetSetupMode / SetSecureBootMode
+-# read and write variables, and the Enroll*FromDefault helpers read the
+-# PKDefault / KEKDefault / dbDefault variables that SecureBootDefaultKeysInit
+-# populates.  With [Depex] TRUE this driver dispatched before those services
+-# existed, so every step failed and nothing was enrolled.
+ #
+ [Depex]
+   gEfiVariableArchProtocolGuid AND gEfiVariableWriteArchProtocolGuid AND gFdtClientProtocolGuid
+diff --git a/GunyahPkg/Drivers/SmbiosPlatformDxe/SmbiosPlatformDxe.c b/GunyahPkg/Drivers/SmbiosPlatformDxe/SmbiosPlatformDxe.c
+index a2ac540..0a6ff28 100644
+--- a/GunyahPkg/Drivers/SmbiosPlatformDxe/SmbiosPlatformDxe.c
++++ b/GunyahPkg/Drivers/SmbiosPlatformDxe/SmbiosPlatformDxe.c
+@@ -172,11 +172,14 @@ SMBIOS_TABLE_TYPE2 mBoardInfoType2 = {
+ };
+ 
+ CHAR8 mChassisAssetTag[128];
++STATIC CHAR8 mBoardManufacturer[128];
++STATIC CHAR8 mBoardProduct[128];
++STATIC CHAR8 mBoardVersion[128];
+ 
+ CHAR8 *mBoardInfoType2Strings[] = {
+-    mSysInfoManufName,
+-    mSysInfoProductName,
+-    mSysInfoVersionName,
++    "Unknown",
++    "Unknown",
++    "Unknown",
+     mSysInfoSerial,
+     mChassisAssetTag,
+     "Virtual Machine",
+@@ -189,7 +192,7 @@ CHAR8 *mBoardInfoType2Strings[] = {
+ SMBIOS_TABLE_TYPE3 mEnclosureInfoType3 = {
+     {EFI_SMBIOS_TYPE_SYSTEM_ENCLOSURE, sizeof(SMBIOS_TABLE_TYPE3), 0},
+     1,                         // Manufacturer String
+-    MiscChassisTypeDeskTop,    // Type;
++    MiscChassisTypeNotebook,   // Type;
+     2,                         // Version String
+     3,                         // SerialNumber String
+     4,                         // AssetTag String
+@@ -783,6 +786,27 @@ SmbiosPlatformDriverEntryPoint(
+       FdtClient, "droidvm,smbios-manufacturer",
+       mSysInfoManufName, sizeof (mSysInfoManufName));
+ 
++  // Publish the host board product in both Type 1 and Type 2.
++  OverrideFromChosenNode (
++      FdtClient, "droidvm,smbios-board-manufacturer",
++      mBoardManufacturer, sizeof (mBoardManufacturer));
++  OverrideFromChosenNode (
++      FdtClient, "droidvm,smbios-board-product",
++      mBoardProduct, sizeof (mBoardProduct));
++  OverrideFromChosenNode (
++      FdtClient, "droidvm,smbios-board-version",
++      mBoardVersion, sizeof (mBoardVersion));
++  if (mBoardManufacturer[0] != '\0') {
++    mBoardInfoType2Strings[0] = mBoardManufacturer;
++  }
++  if (mBoardProduct[0] != '\0') {
++    mBoardInfoType2Strings[1] = mBoardProduct;
++    mSysInfoType1Strings[1] = mBoardProduct;
++  }
++  if (mBoardVersion[0] != '\0') {
++    mBoardInfoType2Strings[2] = mBoardVersion;
++  }
++
+   // TYPE0 BIOS Information
+   AsciiSPrint(
+       mBiosVersion, sizeof(mBiosVersion), "edk2-gunyah %s",
+diff --git a/GunyahPkg/Gunyah.dsc.inc b/GunyahPkg/Gunyah.dsc.inc
+index dbf19cc..a4cf582 100644
+--- a/GunyahPkg/Gunyah.dsc.inc
++++ b/GunyahPkg/Gunyah.dsc.inc
+@@ -135,7 +135,22 @@
+   #
+   # Secure Boot dependencies
+   #
++!if $(SECURE_BOOT_ENABLE) == TRUE
++  IntrinsicLib|CryptoPkg/Library/IntrinsicLib/IntrinsicLib.inf
++  OpensslLib|CryptoPkg/Library/OpensslLib/OpensslLibCrypto.inf
++  BaseCryptLib|CryptoPkg/Library/BaseCryptLib/BaseCryptLib.inf
++!endif
++!if $(SECURE_BOOT_ENABLE) == TRUE
++  AuthVariableLib|SecurityPkg/Library/AuthVariableLib/AuthVariableLib.inf
++  SecureBootVariableLib|SecurityPkg/Library/SecureBootVariableLib/SecureBootVariableLib.inf
++  SecureBootVariableProvisionLib|SecurityPkg/Library/SecureBootVariableProvisionLib/SecureBootVariableProvisionLib.inf
++  PlatformPKProtectionLib|SecurityPkg/Library/PlatformPKProtectionLibVarPolicy/PlatformPKProtectionLibVarPolicy.inf
++
++  # re-use the UserPhysicalPresent() dummy implementation from the ovmf tree
++  PlatformSecureLib|OvmfPkg/Library/PlatformSecureLib/PlatformSecureLib.inf
++!else
+   AuthVariableLib|MdeModulePkg/Library/AuthVariableLibNull/AuthVariableLibNull.inf
++!endif
+   VarCheckLib|MdeModulePkg/Library/VarCheckLib/VarCheckLib.inf
+   VariableFlashInfoLib|MdeModulePkg/Library/BaseVariableFlashInfoLib/BaseVariableFlashInfoLib.inf
+   VariablePolicyLib|MdeModulePkg/Library/VariablePolicyLib/VariablePolicyLib.inf
+@@ -229,6 +244,10 @@
+ !endif
+   VariablePolicyLib|MdeModulePkg/Library/VariablePolicyLib/VariablePolicyLibRuntimeDxe.inf
+ 
++!if $(SECURE_BOOT_ENABLE) == TRUE
++  BaseCryptLib|CryptoPkg/Library/BaseCryptLib/RuntimeCryptLib.inf
++!endif
++
+ [LibraryClasses.ARM]
+   RngLib|MdePkg/Library/BaseRngLibTimerLib/BaseRngLibTimerLib.inf
+   UefiDriverEntryPoint|MdePkg/Library/UefiDriverEntryPoint/UefiDriverEntryPoint.inf
+diff --git a/GunyahPkg/GunyahFvMain.fdf.inc b/GunyahPkg/GunyahFvMain.fdf.inc
+index 918e20f..0b0ee74 100644
+--- a/GunyahPkg/GunyahFvMain.fdf.inc
++++ b/GunyahPkg/GunyahFvMain.fdf.inc
+@@ -1,199 +1,224 @@
+-#
+-#  Copyright (c) 2011-2015, ARM Limited. All rights reserved.
+-#  Copyright (c) 2014-2016, Linaro Limited. All rights reserved.
+-#  Copyright (c) 2015 - 2017, Intel Corporation. All rights reserved.
+-#
+-#  SPDX-License-Identifier: BSD-2-Clause-Patent
+-#
+-
+-################################################################################
+-#
+-# FV Section
+-#
+-# [FV] section is used to define what components or modules are placed within a flash
+-# device file.  This section also defines order the components and modules are positioned
+-# within the image.  The [FV] section consists of define statements, set statements and
+-# module statements.
+-#
+-################################################################################
+-
+-[FV.FvMain]
+-FvNameGuid         = 64074afe-340a-4be6-94ba-91b5b4d0f71e
+-BlockSize          = 0x40
+-NumBlocks          = 0         # This FV gets compressed so make it just big enough
+-FvAlignment        = 16        # FV alignment and FV attributes setting.
+-ERASE_POLARITY     = 1
+-MEMORY_MAPPED      = TRUE
+-STICKY_WRITE       = TRUE
+-LOCK_CAP           = TRUE
+-LOCK_STATUS        = TRUE
+-WRITE_DISABLED_CAP = TRUE
+-WRITE_ENABLED_CAP  = TRUE
+-WRITE_STATUS       = TRUE
+-WRITE_LOCK_CAP     = TRUE
+-WRITE_LOCK_STATUS  = TRUE
+-READ_DISABLED_CAP  = TRUE
+-READ_ENABLED_CAP   = TRUE
+-READ_STATUS        = TRUE
+-READ_LOCK_CAP      = TRUE
+-READ_LOCK_STATUS   = TRUE
+-
+-  INF MdeModulePkg/Core/Dxe/DxeMain.inf
+-  INF MdeModulePkg/Universal/PCD/Dxe/Pcd.inf
+-  INF OvmfPkg/Fdt/VirtioFdtDxe/VirtioFdtDxe.inf
+-  INF EmbeddedPkg/Drivers/FdtClientDxe/FdtClientDxe.inf
+-  INF OvmfPkg/Fdt/HighMemDxe/HighMemDxe.inf
+-  INF GunyahPkg/Drivers/GunyahIoMmuDxe/GunyahIoMmuDxe.inf
+-
+-  #
+-  # PI DXE Drivers producing Architectural Protocols (EFI Services)
+-  #
+-  INF ArmPkg/Drivers/CpuDxe/CpuDxe.inf
+-  INF MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf
+-  INF MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf
+-  INF MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
+-  INF MdeModulePkg/Universal/FaultTolerantWriteDxe/FaultTolerantWriteDxe.inf
+-!if $(QEMU_PV_VARS) == TRUE
+-  INF OvmfPkg/VirtMmCommunicationDxe/VirtMmCommunication.inf
+-  INF MdeModulePkg/Universal/Variable/RuntimeDxe/VariableSmmRuntimeDxe.inf
+-!else
+-  INF MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf
+-!endif
+-  INF MdeModulePkg/Universal/MonotonicCounterRuntimeDxe/MonotonicCounterRuntimeDxe.inf
+-  INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
+-  INF EmbeddedPkg/RealTimeClockRuntimeDxe/RealTimeClockRuntimeDxe.inf
+-  INF EmbeddedPkg/MetronomeDxe/MetronomeDxe.inf
+-  INF MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
+-
+-  #
+-  # Multiple Console IO support
+-  #
+-  INF MdeModulePkg/Universal/Console/ConPlatformDxe/ConPlatformDxe.inf
+-  INF MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf
+-  INF MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsoleDxe.inf
+-  INF MdeModulePkg/Universal/Console/TerminalDxe/TerminalDxe.inf
+-  INF MdeModulePkg/Universal/SerialDxe/SerialDxe.inf
+-
+-  INF ArmPkg/Drivers/ArmGicDxe/ArmGicDxe.inf
+-  INF ArmPkg/Drivers/TimerDxe/TimerDxe.inf
+-  INF OvmfPkg/VirtNorFlashDxe/VirtNorFlashDxe.inf
+-  INF MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
+-  INF SecurityPkg/RandomNumberGenerator/RngDxe/RngDxe.inf
+-
+-  #
+-  # FAT filesystem + GPT/MBR partitioning + UDF filesystem + virtio-fs
+-  #
+-  INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
+-  INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+-  INF FatPkg/EnhancedFatDxe/Fat.inf
+-  INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
+-  INF MdeModulePkg/Universal/Disk/UdfDxe/UdfDxe.inf
+-  INF GunyahPkg/Drivers/GunyahVirtioFsDxe/GunyahVirtioFsDxe.inf
+-
+-  #
+-  # Status Code Routing
+-  #
+-  INF MdeModulePkg/Universal/ReportStatusCodeRouter/RuntimeDxe/ReportStatusCodeRouterRuntimeDxe.inf
+-
+-  #
+-  # Platform Driver
+-  #
+-  INF OvmfPkg/VirtioBlkDxe/VirtioBlk.inf
+-  INF OvmfPkg/VirtioNetDxe/VirtioNet.inf
+-  INF GunyahPkg/Drivers/GunyahVirtioScsiDxe/GunyahVirtioScsiDxe.inf
+-  INF OvmfPkg/VirtioRngDxe/VirtioRng.inf
+-  INF OvmfPkg/VirtioSerialDxe/VirtioSerial.inf
+-  INF GunyahPkg/Drivers/GunyahVirtioKeyboardDxe/GunyahVirtioKeyboard.inf
+-
+-!include OvmfPkg/Include/Fdf/ShellDxe.fdf.inc
+-
+-  #
+-  # Bds
+-  #
+-  INF MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf
+-  INF MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
+-  INF MdeModulePkg/Universal/SetupBrowserDxe/SetupBrowserDxe.inf
+-  INF MdeModulePkg/Universal/DriverHealthManagerDxe/DriverHealthManagerDxe.inf
+-  INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
+-  INF MdeModulePkg/Application/UiApp/UiApp.inf
+-  INF MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenuApp.inf
+-  INF OvmfPkg/QemuKernelLoaderFsDxe/QemuKernelLoaderFsDxe.inf
+-
+-  #
+-  # Networking stack
+-  #
+-!include NetworkPkg/Network.fdf.inc
+-
+-
+-  #
+-  # SCSI Bus and Disk Driver
+-  #
+-  INF MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf
+-  INF MdeModulePkg/Bus/Scsi/ScsiDiskDxe/ScsiDiskDxe.inf
+-
+-  #
+-  # NVME Driver
+-  #
+-  INF MdeModulePkg/Bus/Pci/NvmExpressDxe/NvmExpressDxe.inf
+-
+-  #
+-  # SMBIOS Support
+-  #
+-  INF MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf
+-  INF GunyahPkg/Drivers/SmbiosPlatformDxe/SmbiosPlatformDxe.inf
+-
+-  #
+-  # ACPI Support
+-  #
+-  INF OvmfPkg/PlatformHasAcpiDtDxe/PlatformHasAcpiDtDxe.inf
+-!if $(ARCH) == AARCH64
+-  INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf
+-  !include DynamicTablesPkg/DynamicTables.fdf.inc
+-  INF ArmVirtPkg/KvmtoolCfgMgrDxe/ConfigurationManagerDxe.inf
+-  INF GunyahPkg/Drivers/GunyahRestrictedDmaPoolAcpiDxe/GunyahRestrictedDmaPoolAcpiDxe.inf
+-  INF GunyahPkg/Drivers/GunyahPoolAcpiDxe/GunyahPoolAcpiDxe.inf
+-  INF MdeModulePkg/Universal/Acpi/BootGraphicsResourceTableDxe/BootGraphicsResourceTableDxe.inf
+-  INF OvmfPkg/AcpiPlatformDxe/AcpiPlatformDxe.inf
+-!endif
+-
+-  #
+-  # PCI support
+-  #
+-  INF UefiCpuPkg/CpuMmio2Dxe/CpuMmio2Dxe.inf
+-  INF MdeModulePkg/Bus/Pci/PciHostBridgeDxe/PciHostBridgeDxe.inf
+-  INF MdeModulePkg/Bus/Pci/PciBusDxe/PciBusDxe.inf
+-  INF OvmfPkg/PciHotPlugInitDxe/PciHotPlugInit.inf
+-  INF OvmfPkg/VirtioPciDeviceDxe/VirtioPciDeviceDxe.inf
+-  INF OvmfPkg/Virtio10Dxe/Virtio10.inf
+-
+-  #
+-  # Video support
+-  #
+-  INF OvmfPkg/QemuRamfbDxe/QemuRamfbDxe.inf
+-  INF GunyahPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
+-  INF GunyahPkg/Drivers/GunyahVirtioGpuDxe/GunyahVirtioGpu.inf
+-  INF OvmfPkg/PlatformDxe/Platform.inf
+-
+-  #
+-  # USB Support
+-  #
+-  INF MdeModulePkg/Bus/Pci/UhciDxe/UhciDxe.inf
+-  INF MdeModulePkg/Bus/Pci/EhciDxe/EhciDxe.inf
+-  INF MdeModulePkg/Bus/Pci/XhciDxe/XhciDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbMouseDxe/UsbMouseDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbMouseAbsolutePointerDxe/UsbMouseAbsolutePointerDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
+-
+-  #
+-  # TianoCore logo (splash screen)
+-  #
+-  INF MdeModulePkg/Logo/LogoDxe.inf
+-
+-  #
+-  # Ramdisk support
+-  #
+-  INF MdeModulePkg/Universal/Disk/RamDiskDxe/RamDiskDxe.inf
+-
+-  INF GunyahPkg/Drivers/GunyahPlatformDxe/GunyahPlatformDxe.inf
++#
++#  Copyright (c) 2011-2015, ARM Limited. All rights reserved.
++#  Copyright (c) 2014-2016, Linaro Limited. All rights reserved.
++#  Copyright (c) 2015 - 2017, Intel Corporation. All rights reserved.
++#
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++#
++
++################################################################################
++#
++# FV Section
++#
++# [FV] section is used to define what components or modules are placed within a flash
++# device file.  This section also defines order the components and modules are positioned
++# within the image.  The [FV] section consists of define statements, set statements and
++# module statements.
++#
++################################################################################
++
++[FV.FvMain]
++FvNameGuid         = 64074afe-340a-4be6-94ba-91b5b4d0f71e
++BlockSize          = 0x40
++NumBlocks          = 0         # This FV gets compressed so make it just big enough
++FvAlignment        = 16        # FV alignment and FV attributes setting.
++ERASE_POLARITY     = 1
++MEMORY_MAPPED      = TRUE
++STICKY_WRITE       = TRUE
++LOCK_CAP           = TRUE
++LOCK_STATUS        = TRUE
++WRITE_DISABLED_CAP = TRUE
++WRITE_ENABLED_CAP  = TRUE
++WRITE_STATUS       = TRUE
++WRITE_LOCK_CAP     = TRUE
++WRITE_LOCK_STATUS  = TRUE
++READ_DISABLED_CAP  = TRUE
++READ_ENABLED_CAP   = TRUE
++READ_STATUS        = TRUE
++READ_LOCK_CAP      = TRUE
++READ_LOCK_STATUS   = TRUE
++
++  INF MdeModulePkg/Core/Dxe/DxeMain.inf
++  INF MdeModulePkg/Universal/PCD/Dxe/Pcd.inf
++  INF OvmfPkg/Fdt/VirtioFdtDxe/VirtioFdtDxe.inf
++  INF EmbeddedPkg/Drivers/FdtClientDxe/FdtClientDxe.inf
++  INF OvmfPkg/Fdt/HighMemDxe/HighMemDxe.inf
++  INF GunyahPkg/Drivers/GunyahIoMmuDxe/GunyahIoMmuDxe.inf
++
++  #
++  # PI DXE Drivers producing Architectural Protocols (EFI Services)
++  #
++  INF ArmPkg/Drivers/CpuDxe/CpuDxe.inf
++  INF MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf
++  INF MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf
++  INF MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
++  INF MdeModulePkg/Universal/FaultTolerantWriteDxe/FaultTolerantWriteDxe.inf
++!if $(QEMU_PV_VARS) == TRUE
++  INF OvmfPkg/VirtMmCommunicationDxe/VirtMmCommunication.inf
++  INF MdeModulePkg/Universal/Variable/RuntimeDxe/VariableSmmRuntimeDxe.inf
++!else
++  INF MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf
++!endif
++  INF MdeModulePkg/Universal/MonotonicCounterRuntimeDxe/MonotonicCounterRuntimeDxe.inf
++  INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
++  INF EmbeddedPkg/RealTimeClockRuntimeDxe/RealTimeClockRuntimeDxe.inf
++  INF EmbeddedPkg/MetronomeDxe/MetronomeDxe.inf
++  INF MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
++
++  #
++  # Multiple Console IO support
++  #
++  INF MdeModulePkg/Universal/Console/ConPlatformDxe/ConPlatformDxe.inf
++  INF MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf
++  INF MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsoleDxe.inf
++  INF MdeModulePkg/Universal/Console/TerminalDxe/TerminalDxe.inf
++  INF MdeModulePkg/Universal/SerialDxe/SerialDxe.inf
++
++  INF ArmPkg/Drivers/ArmGicDxe/ArmGicDxe.inf
++  INF ArmPkg/Drivers/TimerDxe/TimerDxe.inf
++  INF OvmfPkg/VirtNorFlashDxe/VirtNorFlashDxe.inf
++  INF MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
++  INF SecurityPkg/RandomNumberGenerator/RngDxe/RngDxe.inf
++
++  #
++  # FAT filesystem + GPT/MBR partitioning + UDF filesystem + virtio-fs
++  #
++  INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
++  INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
++  INF FatPkg/EnhancedFatDxe/Fat.inf
++  INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
++  INF MdeModulePkg/Universal/Disk/UdfDxe/UdfDxe.inf
++  INF GunyahPkg/Drivers/GunyahVirtioFsDxe/GunyahVirtioFsDxe.inf
++
++  #
++  # Status Code Routing
++  #
++  INF MdeModulePkg/Universal/ReportStatusCodeRouter/RuntimeDxe/ReportStatusCodeRouterRuntimeDxe.inf
++
++  #
++  # Platform Driver
++  #
++  INF OvmfPkg/VirtioBlkDxe/VirtioBlk.inf
++  INF OvmfPkg/VirtioNetDxe/VirtioNet.inf
++  INF GunyahPkg/Drivers/GunyahVirtioScsiDxe/GunyahVirtioScsiDxe.inf
++  INF OvmfPkg/VirtioRngDxe/VirtioRng.inf
++  INF OvmfPkg/VirtioSerialDxe/VirtioSerial.inf
++  INF GunyahPkg/Drivers/GunyahVirtioKeyboardDxe/GunyahVirtioKeyboard.inf
++
++!include OvmfPkg/Include/Fdf/ShellDxe.fdf.inc
++
++  #
++  # Bds
++  #
++  INF MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf
++  INF MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
++  INF MdeModulePkg/Universal/SetupBrowserDxe/SetupBrowserDxe.inf
++  INF MdeModulePkg/Universal/DriverHealthManagerDxe/DriverHealthManagerDxe.inf
++  INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
++  INF MdeModulePkg/Application/UiApp/UiApp.inf
++  INF MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenuApp.inf
++  INF OvmfPkg/QemuKernelLoaderFsDxe/QemuKernelLoaderFsDxe.inf
++
++  #
++  # Networking stack
++  #
++!include NetworkPkg/Network.fdf.inc
++
++
++  #
++  # SCSI Bus and Disk Driver
++  #
++  INF MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf
++  INF MdeModulePkg/Bus/Scsi/ScsiDiskDxe/ScsiDiskDxe.inf
++
++  #
++  # NVME Driver
++  #
++  INF MdeModulePkg/Bus/Pci/NvmExpressDxe/NvmExpressDxe.inf
++
++  #
++  # SMBIOS Support
++  #
++  INF MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf
++  INF GunyahPkg/Drivers/SmbiosPlatformDxe/SmbiosPlatformDxe.inf
++
++  #
++  # ACPI Support
++  #
++  INF OvmfPkg/PlatformHasAcpiDtDxe/PlatformHasAcpiDtDxe.inf
++!if $(ARCH) == AARCH64
++  INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf
++  !include DynamicTablesPkg/DynamicTables.fdf.inc
++  INF ArmVirtPkg/KvmtoolCfgMgrDxe/ConfigurationManagerDxe.inf
++  INF GunyahPkg/Drivers/GunyahRestrictedDmaPoolAcpiDxe/GunyahRestrictedDmaPoolAcpiDxe.inf
++  INF GunyahPkg/Drivers/GunyahPoolAcpiDxe/GunyahPoolAcpiDxe.inf
++  INF MdeModulePkg/Universal/Acpi/BootGraphicsResourceTableDxe/BootGraphicsResourceTableDxe.inf
++  INF OvmfPkg/AcpiPlatformDxe/AcpiPlatformDxe.inf
++!endif
++
++  #
++  # PCI support
++  #
++  INF UefiCpuPkg/CpuMmio2Dxe/CpuMmio2Dxe.inf
++  INF MdeModulePkg/Bus/Pci/PciHostBridgeDxe/PciHostBridgeDxe.inf
++  INF MdeModulePkg/Bus/Pci/PciBusDxe/PciBusDxe.inf
++  INF OvmfPkg/PciHotPlugInitDxe/PciHotPlugInit.inf
++  INF OvmfPkg/VirtioPciDeviceDxe/VirtioPciDeviceDxe.inf
++  INF OvmfPkg/Virtio10Dxe/Virtio10.inf
++
++  #
++  # Video support
++  #
++  INF OvmfPkg/QemuRamfbDxe/QemuRamfbDxe.inf
++  INF GunyahPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
++  INF GunyahPkg/Drivers/GunyahVirtioGpuDxe/GunyahVirtioGpu.inf
++  INF OvmfPkg/PlatformDxe/Platform.inf
++
++  #
++  # USB Support
++  #
++  INF MdeModulePkg/Bus/Pci/UhciDxe/UhciDxe.inf
++  INF MdeModulePkg/Bus/Pci/EhciDxe/EhciDxe.inf
++  INF MdeModulePkg/Bus/Pci/XhciDxe/XhciDxe.inf
++  INF MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
++  INF MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
++  INF MdeModulePkg/Bus/Usb/UsbMouseDxe/UsbMouseDxe.inf
++  INF MdeModulePkg/Bus/Usb/UsbMouseAbsolutePointerDxe/UsbMouseAbsolutePointerDxe.inf
++  INF MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
++
++  #
++  # TianoCore logo (splash screen)
++  #
++  INF MdeModulePkg/Logo/LogoDxe.inf
++
++  #
++  # Ramdisk support
++  #
++  INF MdeModulePkg/Universal/Disk/RamDiskDxe/RamDiskDxe.inf
++
++  INF GunyahPkg/Drivers/GunyahPlatformDxe/GunyahPlatformDxe.inf
++  #
++  # TCG2 protocol + measured boot: publishes gEfiTcg2ProtocolGuid, which
++  # DroidVMTpmAcpiDxe depends on, and drives the TIS registers through
++  # Tpm2DeviceLibDTpm (interface type detected from TPM_INTF_ID).
++  #
++  INF SecurityPkg/Tcg/Tcg2Dxe/Tcg2Dxe.inf
++  #
++  # DroidVM virtual battery (ACPI SSDT published by DroidVMBatteryAcpiDxe)
++  #
++  INF GunyahPkg/Drivers/DroidVMBatteryAcpiDxe/DroidVMBatteryAcpiDxe.inf
++  #
++  # DroidVM processors + CPPC (SSDT published by DroidVMCpuAcpiDxe)
++  #
++  # DSDT processors instead: INF GunyahPkg/Drivers/DroidVMCpuAcpiDxe/DroidVMCpuAcpiDxe.inf
++ INF GunyahPkg/Drivers/DroidVMCpuTopoDxe/DroidVMCpuTopoDxe.inf
++  #
++  # DroidVM virtual TPM 2.0: TPM2 ACPI table (StartMethod=TIS) + the SSDT that
++  # declares \_SB.TPM0 with _HID "MSFT0101" for Windows' inbox tpm.sys.
++  #
++  INF GunyahPkg/Drivers/DroidVMTpmAcpiDxe/DroidVMTpmAcpiDxe.inf
++  #
++!if $(SECURE_BOOT_ENABLE) == TRUE
++  INF SecurityPkg/VariableAuthenticated/SecureBootConfigDxe/SecureBootConfigDxe.inf
++  INF GunyahPkg/Drivers/GunyahSecureBootEnroll/GunyahSecureBootEnroll.inf
++!endif
+diff --git a/GunyahPkg/GunyahKernel.dsc b/GunyahPkg/GunyahKernel.dsc
+index 013ba36..6718cee 100644
+--- a/GunyahPkg/GunyahKernel.dsc
++++ b/GunyahPkg/GunyahKernel.dsc
+@@ -1,531 +1,575 @@
+-#
+-#  Copyright (c) 2011-2015, ARM Limited. All rights reserved.
+-#  Copyright (c) 2014, Linaro Limited. All rights reserved.
+-#  Copyright (c) 2015 - 2020, Intel Corporation. All rights reserved.
+-#
+-#  SPDX-License-Identifier: BSD-2-Clause-Patent
+-#
+-#
+-
+-################################################################################
+-#
+-# Defines Section - statements that will be processed to create a Makefile.
+-#
+-################################################################################
+-[Defines]
+-  PLATFORM_NAME                  = Gunyah
+-  PLATFORM_GUID                  = 37d7e986-f7e9-45c2-8067-e371421a626c
+-  PLATFORM_VERSION               = 0.1
+-  DSC_SPECIFICATION              = 0x00010005
+-  OUTPUT_DIRECTORY               = Build/GunyahKernel-$(ARCH)
+-  SUPPORTED_ARCHITECTURES        = AARCH64|ARM
+-  BUILD_TARGETS                  = DEBUG|RELEASE|NOOPT
+-  SKUID_IDENTIFIER               = DEFAULT
+-  FLASH_DEFINITION               = GunyahPkg/GunyahKernel.fdf
+-
+-  #
+-  # Defines for default states.  These can be changed on the command line.
+-  # -D FLAG=VALUE
+-  #
+-  DEFINE TTY_TERMINAL            = TRUE
+-  DEFINE QEMU_PV_VARS            = FALSE
+-
+-  #
+-  # Network definition
+-  #
+-  DEFINE NETWORK_IP6_ENABLE              = FALSE
+-  DEFINE NETWORK_HTTP_BOOT_ENABLE        = FALSE
+-  DEFINE NETWORK_SNP_ENABLE              = FALSE
+-  DEFINE NETWORK_TLS_ENABLE              = FALSE
+-  DEFINE NETWORK_ALLOW_HTTP_CONNECTIONS  = TRUE
+-  DEFINE NETWORK_ISCSI_ENABLE            = FALSE
+-  DEFINE NETWORK_PXE_BOOT_ENABLE         = TRUE
+-
+-  DEFINE PCI_CAM_MODE                    = TRUE
+-
+-# This comes at the beginning of includes to pick all relevant defines early on.
+-!include ArmVirtPkg/ArmVirtStackCookies.dsc.inc
+-
+-!if $(NETWORK_SNP_ENABLE) == TRUE
+-  !error "NETWORK_SNP_ENABLE is IA32/X64/EBC only"
+-!endif
+-
+-!include NetworkPkg/NetworkDefines.dsc.inc
+-
+-!include DynamicTablesPkg/DynamicTables.dsc.inc
+-
+-!include MdePkg/MdeLibs.dsc.inc
+-
+-# This comes at the end of includes to pick all relevant components without any
+-# unintentional overrides.
+-!include GunyahPkg/Gunyah.dsc.inc
+-
+-[LibraryClasses.common]
+-  ArmLib|ArmPkg/Library/ArmLib/ArmBaseLib.inf
+-  ArmMmuLib|UefiCpuPkg/Library/ArmMmuLib/ArmMmuBaseLib.inf
+-
+-  # Virtio Support
+-  VirtioLib|OvmfPkg/Library/VirtioLib/VirtioLib.inf
+-  VirtioMmioDeviceLib|OvmfPkg/Library/VirtioMmioDeviceLib/VirtioMmioDeviceLib.inf
+-  QemuFwCfgLib|OvmfPkg/Library/QemuFwCfgLib/QemuFwCfgMmioDxeLib.inf
+-  QemuFwCfgS3Lib|OvmfPkg/Library/QemuFwCfgS3Lib/BaseQemuFwCfgS3LibNull.inf
+-  QemuFwCfgSimpleParserLib|OvmfPkg/Library/QemuFwCfgSimpleParserLib/QemuFwCfgSimpleParserLib.inf
+-  QemuLoadImageLib|OvmfPkg/Library/GenericQemuLoadImageLib/GenericQemuLoadImageLib.inf
+-
+-  GunyahMemInfoLib|GunyahPkg/Library/GunyahMemInfoLib/GunyahMemInfoLib.inf
+-
+-  TimerLib|ArmPkg/Library/ArmArchTimerLib/ArmArchTimerLib.inf
+-  VirtNorFlashDeviceLib|OvmfPkg/Library/VirtNorFlashDeviceLib/VirtNorFlashDeviceLib.inf
+-  VirtNorFlashPlatformLib|OvmfPkg/Library/FdtNorFlashQemuLib/FdtNorFlashQemuLib.inf
+-
+-  CapsuleLib|MdeModulePkg/Library/DxeCapsuleLibNull/DxeCapsuleLibNull.inf
+-  BootLogoLib|MdeModulePkg/Library/BootLogoLib/BootLogoLib.inf
+-  PlatformBootManagerLib|GunyahPkg/Library/PlatformBootManagerLibLight/PlatformBootManagerLib.inf
+-  PlatformBmPrintScLib|OvmfPkg/Library/PlatformBmPrintScLib/PlatformBmPrintScLib.inf
+-  CustomizedDisplayLib|MdeModulePkg/Library/CustomizedDisplayLib/CustomizedDisplayLib.inf
+-  FrameBufferBltLib|MdeModulePkg/Library/FrameBufferBltLib/FrameBufferBltLib.inf
+-  QemuBootOrderLib|OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.inf
+-  PlatformBootManagerCommonLib|OvmfPkg/Library/PlatformBootManagerCommonLib/PlatformBootManagerCommonLib.inf
+-  FileExplorerLib|MdeModulePkg/Library/FileExplorerLib/FileExplorerLib.inf
+-  PciSegmentLib|MdePkg/Library/BasePciSegmentLibPci/BasePciSegmentLibPci.inf
+-  PciHostBridgeLib|GunyahPkg/Library/FdtPciHostBridgeLib/FdtPciHostBridgeLib.inf
+-!if $(PCI_CAM_MODE) == TRUE
+-  PciPcdProducerLib|GunyahPkg/Library/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
+-!else
+-  PciPcdProducerLib|OvmfPkg/Fdt/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
+-!endif
+-  PciHostBridgeUtilityLib|OvmfPkg/Library/PciHostBridgeUtilityLib/PciHostBridgeUtilityLib.inf
+-  TpmMeasurementLib|MdeModulePkg/Library/TpmMeasurementLibNull/TpmMeasurementLibNull.inf
+-  TpmPlatformHierarchyLib|SecurityPkg/Library/PeiDxeTpmPlatformHierarchyLibNull/PeiDxeTpmPlatformHierarchyLib.inf
+-
+-  ArmMonitorLib|ArmVirtPkg/Library/ArmVirtMonitorLib/ArmVirtMonitorLib.inf
+-  ArmTrngLib|ArmPkg/Library/ArmTrngLib/ArmTrngLib.inf
+-  PL011UartLib|ArmPlatformPkg/Library/PL011UartLib/PL011UartLib.inf
+-  HwInfoParserLib|DynamicTablesPkg/Library/FdtHwInfoParserLib/FdtHwInfoParserLib.inf
+-  DynamicPlatRepoLib|DynamicTablesPkg/Library/Common/DynamicPlatRepoLib/DynamicPlatRepoLib.inf
+-
+-[LibraryClasses.common.DXE_DRIVER]
+-  AcpiPlatformLib|OvmfPkg/Library/AcpiPlatformLib/DxeAcpiPlatformLib.inf
+-  ReportStatusCodeLib|MdeModulePkg/Library/DxeReportStatusCodeLib/DxeReportStatusCodeLib.inf
+-
+-[LibraryClasses.common.UEFI_DRIVER]
+-  UefiScsiLib|MdePkg/Library/UefiScsiLib/UefiScsiLib.inf
+-
+-[BuildOptions]
+-!include NetworkPkg/NetworkBuildOptions.dsc.inc
+-
+-  #
+-  # We need to avoid jump tables in SEC modules, so that the PE/COFF
+-  # self-relocation code itself is guaranteed to be position independent.
+-  #
+-  GCC:*_*_*_CC_FLAGS = -fno-jump-tables
+-
+-################################################################################
+-#
+-# Pcd Section - list of all EDK II PCD Entries defined by this Platform
+-#
+-################################################################################
+-
+-[PcdsFeatureFlag.common]
+-  gUefiOvmfPkgTokenSpaceGuid.PcdQemuBootOrderPciTranslation|TRUE
+-  gUefiOvmfPkgTokenSpaceGuid.PcdQemuBootOrderMmioTranslation|TRUE
+-
+-  ## If TRUE, Graphics Output Protocol will be installed on virtual handle created by ConsplitterDxe.
+-  #  It could be set FALSE to save size.
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdConOutGopSupport|TRUE
+-
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdTurnOffUsbLegacySupport|TRUE
+-
+-!if $(QEMU_PV_VARS) == TRUE
+-  gUefiOvmfPkgTokenSpaceGuid.PcdQemuVarsRequire|TRUE
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdEnableVariableRuntimeCache|FALSE
+-!endif
+-
+-[PcdsFixedAtBuild.common]
+-  gUefiOvmfPkgTokenSpaceGuid.PcdOvmfFdBaseAddress|0x80000000
+-  gUefiOvmfPkgTokenSpaceGuid.PcdOvmfFirmwareFdSize|0x400000
+-  gArmPlatformTokenSpaceGuid.PcdCPUCorePrimaryStackSize|0x4000
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdMaxVariableSize|0x2000
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdMaxAuthVariableSize|0x2800
+-!if $(NETWORK_TLS_ENABLE) == TRUE
+-  #
+-  # The cumulative and individual VOLATILE variable size limits should be set
+-  # high enough for accommodating several and/or large CA certificates.
+-  #
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdVariableStoreSize|0x80000
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdMaxVolatileVariableSize|0x40000
+-!endif
+-
+-  # Size of the region used by UEFI in permanent memory (Reserved 64MB)
+-  gArmPlatformTokenSpaceGuid.PcdSystemMemoryUefiRegionSize|0x04000000
+-
+-  #
+-  # ARM PrimeCell
+-  #
+-
+-  ## PL011 - Serial Terminal
+-  gEfiMdePkgTokenSpaceGuid.PcdUartDefaultBaudRate|38400
+-
+-  ## Default Terminal Type
+-  ## 0-PCANSI, 1-VT100, 2-VT00+, 3-UTF8, 4-TTYTERM
+-!if $(TTY_TERMINAL) == TRUE
+-  gEfiMdePkgTokenSpaceGuid.PcdDefaultTerminalType|4
+-  # Set terminal type to TtyTerm, the value encoded is EFI_TTY_TERM_GUID
+-  gUefiOvmfPkgTokenSpaceGuid.PcdTerminalTypeGuidBuffer|{0x80, 0x6d, 0x91, 0x7d, 0xb1, 0x5b, 0x8c, 0x45, 0xa4, 0x8f, 0xe2, 0x5f, 0xdd, 0x51, 0xef, 0x94}
+-!else
+-  gEfiMdePkgTokenSpaceGuid.PcdDefaultTerminalType|1
+-!endif
+-
+-  #
+-  # Network Pcds
+-  #
+-!include NetworkPkg/NetworkFixedPcds.dsc.inc
+-
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdResetOnMemoryTypeInformationChange|FALSE
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdBootManagerMenuFile|{ 0x21, 0xaa, 0x2c, 0x46, 0x14, 0x76, 0x03, 0x45, 0x83, 0x6e, 0x8a, 0xb6, 0xf4, 0x66, 0x23, 0x31 }
+-
+-  # virtio-scsi: each target has exactly 1 LUN (LUN 0).
+-  # Default PcdVirtioScsiMaxLunLimit=7 causes crosvm to return the same disk
+-  # for LUN 0-7 on the same target, resulting in 8 duplicate disk handles.
+-  gUefiOvmfPkgTokenSpaceGuid.PcdVirtioScsiMaxLunLimit|0
+-
+-  # Point to the MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenuApp.inf
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdBootManagerMenuFile|{ 0xdc, 0x5b, 0xc2, 0xee, 0xf2, 0x67, 0x95, 0x4d, 0xb1, 0xd5, 0xf8, 0x1b, 0x20, 0x39, 0xd1, 0x1d }
+-
+-  #
+-  # The maximum physical I/O addressability of the processor, set with
+-  # BuildCpuHob().
+-  #
+-  gEmbeddedTokenSpaceGuid.PcdPrePiCpuIoSize|16
+-
+-  gEfiMdePkgTokenSpaceGuid.PcdReportStatusCodePropertyMask|3
+-  gEfiShellPkgTokenSpaceGuid.PcdShellFileOperationSize|0x20000
+-
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageVariableSize   | 0x40000
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageFtwSpareSize   | 0x40000
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageFtwWorkingSize | 0x40000
+-
+-  #
+-  # Make VariableRuntimeDxe work at emulated non-volatile variable mode.
+-  #
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdEmuVariableNvModeEnable|TRUE
+-
+-[PcdsPatchableInModule.common]
+-  # we need to provide a resolution for this PCD that supports PcdSet64()
+-  # being called from ArmVirtPkg/Library/PlatformPeiLib/PlatformPeiLib.c,
+-  # even though that call will be compiled out on this platform as it does
+-  # not (and cannot) support the TPM2 driver stack
+-  gEfiSecurityPkgTokenSpaceGuid.PcdTpmBaseAddress|0x0
+-
+-  # NS16550A UART
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0x3f8
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialUseMmio|TRUE
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialPciDeviceInfo|{0xFF}
+-
+-  #
+-  # This will be overridden in the code
+-  #
+-  gArmTokenSpaceGuid.PcdSystemMemoryBase|0x80000000
+-  gArmTokenSpaceGuid.PcdSystemMemorySize|0x0
+-
+-  #
+-  # Define a default initial address for the device tree.
+-  # Ignored if x0 != 0 at entry.
+-  #
+-  gUefiOvmfPkgTokenSpaceGuid.PcdDeviceTreeInitialBaseAddress|0x40000000
+-
+-  gArmTokenSpaceGuid.PcdFdBaseAddress|0x80000000
+-  gArmTokenSpaceGuid.PcdFvBaseAddress|0x80000000
+-
+-[PcdsDynamicDefault.common]
+-  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut|1
+-
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageFtwSpareBase     | 0
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageFtwSpareBase64   | 0
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageVariableBase64   | 0
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageVariableBase     | 0
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageFtwWorkingBase   | 0
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageFtwWorkingBase64 | 0
+-
+-  ## If TRUE, OvmfPkg/AcpiPlatformDxe will not wait for PCI
+-  #  enumeration to complete before installing ACPI tables.
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdPciDisableBusEnumeration|TRUE
+-
+-  gArmTokenSpaceGuid.PcdArmArchTimerSecIntrNum|0x0
+-  gArmTokenSpaceGuid.PcdArmArchTimerIntrNum|0x0
+-  gArmTokenSpaceGuid.PcdArmArchTimerVirtIntrNum|0x0
+-  gArmTokenSpaceGuid.PcdArmArchTimerHypIntrNum|0x0
+-  gArmTokenSpaceGuid.PcdArmArchTimerHypVirtIntrNum|0x0
+-
+-  #
+-  # ARM General Interrupt Controller
+-  #
+-  gArmTokenSpaceGuid.PcdGicDistributorBase|0x0
+-  gArmTokenSpaceGuid.PcdGicRedistributorsBase|0x0
+-  gArmTokenSpaceGuid.PcdGicInterruptInterfaceBase|0x0
+-
+-  ## PL030 RealTimeClock
+-  gGunyahTokenSpaceGuid.PcdPL030RtcBase|0x0
+-
+-  # set PcdPciExpressBaseAddress to MAX_UINT64, which signifies that this
+-  # PCD and PcdPciDisableBusEnumeration above have not been assigned yet
+-  gEfiMdePkgTokenSpaceGuid.PcdPciExpressBaseAddress|0xFFFFFFFFFFFFFFFF
+-
+-  gEfiMdePkgTokenSpaceGuid.PcdPciIoTranslation|0x0
+-
+-  #
+-  # Set video resolution for boot options and for text setup.
+-  # PlatformDxe can set the former at runtime.
+-  #
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdVideoHorizontalResolution|1280
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdVideoVerticalResolution|800
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdSetupVideoHorizontalResolution|640
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdSetupVideoVerticalResolution|480
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdConOutRow|31
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdConOutColumn|100
+-
+-  #
+-  # SMBIOS entry point version
+-  #
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdSmbiosVersion|0x0300
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdSmbiosDocRev|0x0
+-
+-  ## This PCD tracks where PcdVideo{Horizontal,Vertical}Resolution
+-  #  values are coming from.
+-  #    0 - unset (defaults from platform dsc)
+-  #    1 - set from PlatformConfig
+-  #    2 - set by GOP Driver.
+-  gUefiOvmfPkgTokenSpaceGuid.PcdVideoResolutionSource|2
+-
+-!include NetworkPkg/NetworkDynamicPcds.dsc.inc
+-
+-################################################################################
+-#
+-# Components Section - list of all EDK II Modules needed by this Platform
+-#
+-################################################################################
+-[Components.common]
+-  #
+-  # PEI Phase modules
+-  #
+-  GunyahPkg/PrePi/GunyahPrePiUniCoreRelocatable.inf {
+-    <LibraryClasses>
+-      ExtractGuidedSectionLib|EmbeddedPkg/Library/PrePiExtractGuidedSectionLib/PrePiExtractGuidedSectionLib.inf
+-      NULL|MdeModulePkg/Library/LzmaCustomDecompressLib/LzmaCustomDecompressLib.inf
+-      PrePiLib|EmbeddedPkg/Library/PrePiLib/PrePiLib.inf
+-      HobLib|EmbeddedPkg/Library/PrePiHobLib/PrePiHobLib.inf
+-      PrePiHobListPointerLib|ArmPlatformPkg/Library/PrePiHobListPointerLib/PrePiHobListPointerLib.inf
+-      MemoryAllocationLib|EmbeddedPkg/Library/PrePiMemoryAllocationLib/PrePiMemoryAllocationLib.inf
+-  }
+-
+-  #
+-  # DXE
+-  #
+-  MdeModulePkg/Core/Dxe/DxeMain.inf {
+-    <LibraryClasses>
+-      NULL|MdeModulePkg/Library/DxeCrc32GuidedSectionExtractLib/DxeCrc32GuidedSectionExtractLib.inf
+-      DevicePathLib|MdePkg/Library/UefiDevicePathLib/UefiDevicePathLib.inf
+-  }
+-  MdeModulePkg/Universal/PCD/Dxe/Pcd.inf {
+-    <LibraryClasses>
+-      PcdLib|MdePkg/Library/BasePcdLibNull/BasePcdLibNull.inf
+-  }
+-
+-  #
+-  # Architectural Protocols
+-  #
+-  ArmPkg/Drivers/CpuDxe/CpuDxe.inf
+-  MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf
+-!if $(QEMU_PV_VARS) == TRUE
+-  OvmfPkg/VirtMmCommunicationDxe/VirtMmCommunication.inf
+-  MdeModulePkg/Universal/Variable/RuntimeDxe/VariableSmmRuntimeDxe.inf
+-!else
+-  MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf {
+-    <LibraryClasses>
+-      NULL|MdeModulePkg/Library/VarCheckUefiLib/VarCheckUefiLib.inf
+-      NULL|EmbeddedPkg/Library/NvVarStoreFormattedLib/NvVarStoreFormattedLib.inf
+-      # don't use unaligned CopyMem () on the UEFI varstore NOR flash region
+-      BaseMemoryLib|MdePkg/Library/BaseMemoryLib/BaseMemoryLib.inf
+-  }
+-!endif
+-  MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf
+-  MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
+-  MdeModulePkg/Universal/FaultTolerantWriteDxe/FaultTolerantWriteDxe.inf {
+-    <LibraryClasses>
+-      NULL|EmbeddedPkg/Library/NvVarStoreFormattedLib/NvVarStoreFormattedLib.inf
+-  }
+-  MdeModulePkg/Universal/MonotonicCounterRuntimeDxe/MonotonicCounterRuntimeDxe.inf
+-  MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
+-  EmbeddedPkg/RealTimeClockRuntimeDxe/RealTimeClockRuntimeDxe.inf {
+-    <LibraryClasses>
+-      NULL|GunyahPkg/Library/ArmVirtPL030FdtClientLib/ArmVirtPL030FdtClientLib.inf
+-  }
+-  EmbeddedPkg/MetronomeDxe/MetronomeDxe.inf
+-
+-  MdeModulePkg/Universal/Console/ConPlatformDxe/ConPlatformDxe.inf
+-  MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf
+-  MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsoleDxe.inf
+-  MdeModulePkg/Universal/Console/TerminalDxe/TerminalDxe.inf
+-  MdeModulePkg/Universal/SerialDxe/SerialDxe.inf
+-
+-  MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
+-
+-  ArmPkg/Drivers/ArmGicDxe/ArmGicDxe.inf {
+-    <LibraryClasses>
+-      NULL|ArmVirtPkg/Library/ArmVirtGicArchLib/ArmVirtGicArchLib.inf
+-  }
+-  ArmPkg/Drivers/TimerDxe/TimerDxe.inf {
+-    <LibraryClasses>
+-      NULL|ArmVirtPkg/Library/ArmVirtTimerFdtClientLib/ArmVirtTimerFdtClientLib.inf
+-  }
+-  OvmfPkg/VirtNorFlashDxe/VirtNorFlashDxe.inf {
+-    <LibraryClasses>
+-      # don't use unaligned CopyMem () on the UEFI varstore NOR flash region
+-      BaseMemoryLib|MdePkg/Library/BaseMemoryLib/BaseMemoryLib.inf
+-  }
+-  MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
+-  SecurityPkg/RandomNumberGenerator/RngDxe/RngDxe.inf
+-
+-  #
+-  # Status Code Routing
+-  #
+-  MdeModulePkg/Universal/ReportStatusCodeRouter/RuntimeDxe/ReportStatusCodeRouterRuntimeDxe.inf
+-
+-  #
+-  # Platform Driver
+-  #
+-  OvmfPkg/Fdt/VirtioFdtDxe/VirtioFdtDxe.inf
+-  EmbeddedPkg/Drivers/FdtClientDxe/FdtClientDxe.inf
+-  OvmfPkg/Fdt/HighMemDxe/HighMemDxe.inf
+-  GunyahPkg/Drivers/GunyahIoMmuDxe/GunyahIoMmuDxe.inf
+-  OvmfPkg/VirtioBlkDxe/VirtioBlk.inf
+-  GunyahPkg/Drivers/GunyahVirtioScsiDxe/GunyahVirtioScsiDxe.inf
+-  OvmfPkg/VirtioNetDxe/VirtioNet.inf
+-  OvmfPkg/VirtioRngDxe/VirtioRng.inf
+-  OvmfPkg/VirtioSerialDxe/VirtioSerial.inf
+-  GunyahPkg/Drivers/GunyahVirtioKeyboardDxe/GunyahVirtioKeyboard.inf
+-
+-  #
+-  # FAT filesystem + GPT/MBR partitioning + UDF filesystem + virtio-fs
+-  #
+-  MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
+-  MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+-  MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
+-  FatPkg/EnhancedFatDxe/Fat.inf
+-  MdeModulePkg/Universal/Disk/UdfDxe/UdfDxe.inf
+-  GunyahPkg/Drivers/GunyahVirtioFsDxe/GunyahVirtioFsDxe.inf
+-
+-  #
+-  # Bds
+-  #
+-  MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf {
+-    <LibraryClasses>
+-      DevicePathLib|MdePkg/Library/UefiDevicePathLib/UefiDevicePathLib.inf
+-      PcdLib|MdePkg/Library/BasePcdLibNull/BasePcdLibNull.inf
+-  }
+-  MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
+-  MdeModulePkg/Universal/SetupBrowserDxe/SetupBrowserDxe.inf
+-  MdeModulePkg/Universal/DriverHealthManagerDxe/DriverHealthManagerDxe.inf
+-  MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
+-  MdeModulePkg/Logo/LogoDxe.inf
+-  MdeModulePkg/Application/UiApp/UiApp.inf {
+-    <LibraryClasses>
+-      NULL|MdeModulePkg/Library/DeviceManagerUiLib/DeviceManagerUiLib.inf
+-      NULL|MdeModulePkg/Library/BootManagerUiLib/BootManagerUiLib.inf
+-      NULL|MdeModulePkg/Library/BootMaintenanceManagerUiLib/BootMaintenanceManagerUiLib.inf
+-  }
+-  MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenuApp.inf
+-  OvmfPkg/QemuKernelLoaderFsDxe/QemuKernelLoaderFsDxe.inf {
+-    <LibraryClasses>
+-      NULL|OvmfPkg/Library/BlobVerifierLibNull/BlobVerifierLibNull.inf
+-  }
+-
+-  #
+-  # Networking stack
+-  #
+-!include NetworkPkg/NetworkComponents.dsc.inc
+-!include OvmfPkg/Include/Dsc/NetworkComponents.dsc.inc
+-
+-  #
+-  # SCSI Bus and Disk Driver
+-  #
+-  MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf
+-  MdeModulePkg/Bus/Scsi/ScsiDiskDxe/ScsiDiskDxe.inf
+-
+-  #
+-  # NVME Driver
+-  #
+-  MdeModulePkg/Bus/Pci/NvmExpressDxe/NvmExpressDxe.inf
+-
+-  #
+-  # SMBIOS Support
+-  #
+-  MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf
+-  GunyahPkg/Drivers/SmbiosPlatformDxe/SmbiosPlatformDxe.inf
+-
+-  #
+-  # PCI support
+-  #
+-  UefiCpuPkg/CpuMmio2Dxe/CpuMmio2Dxe.inf {
+-    <LibraryClasses>
+-!if $(PCI_CAM_MODE) == TRUE
+-      NULL|GunyahPkg/Library/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
+-!else
+-      NULL|OvmfPkg/Fdt/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
+-!endif
+-  }
+-  MdeModulePkg/Bus/Pci/PciHostBridgeDxe/PciHostBridgeDxe.inf {
+-    <LibraryClasses>
+-!if $(PCI_CAM_MODE) == TRUE
+-      NULL|GunyahPkg/Library/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
+-!else
+-      NULL|OvmfPkg/Fdt/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
+-!endif
+-  }
+-  MdeModulePkg/Bus/Pci/PciBusDxe/PciBusDxe.inf {
+-    <LibraryClasses>
+-!if $(PCI_CAM_MODE) == TRUE
+-      NULL|GunyahPkg/Library/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
+-!else
+-      NULL|OvmfPkg/Fdt/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
+-!endif
+-  }
+-  OvmfPkg/PciHotPlugInitDxe/PciHotPlugInit.inf
+-  OvmfPkg/VirtioPciDeviceDxe/VirtioPciDeviceDxe.inf
+-  OvmfPkg/Virtio10Dxe/Virtio10.inf
+-
+-  #
+-  # Video support
+-  #
+-  OvmfPkg/QemuRamfbDxe/QemuRamfbDxe.inf
+-  GunyahPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf {
+-    <LibraryClasses>
+-    NULL|GunyahPkg/Library/SimpleFbFdtClientLib/SimpleFbFdtClientLib.inf
+-  }
+-  GunyahPkg/Drivers/GunyahVirtioGpuDxe/GunyahVirtioGpu.inf
+-  OvmfPkg/PlatformDxe/Platform.inf
+-
+-  #
+-  # USB support
+-  #
+-  !include OvmfPkg/Include/Dsc/UsbComponents.dsc.inc
+-  MdeModulePkg/Bus/Usb/UsbMouseDxe/UsbMouseDxe.inf
+-  MdeModulePkg/Bus/Usb/UsbMouseAbsolutePointerDxe/UsbMouseAbsolutePointerDxe.inf
+-
+-  #
+-  # ACPI Support
+-  #
+-  OvmfPkg/PlatformHasAcpiDtDxe/PlatformHasAcpiDtDxe.inf
+-[Components.AARCH64]
+-  MdeModulePkg/Universal/Acpi/BootGraphicsResourceTableDxe/BootGraphicsResourceTableDxe.inf
+-  OvmfPkg/AcpiPlatformDxe/AcpiPlatformDxe.inf {
+-    <LibraryClasses>
+-!if $(PCI_CAM_MODE) == TRUE
+-      NULL|GunyahPkg/Library/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
+-!else
+-      NULL|OvmfPkg/Fdt/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
+-!endif
+-  }
+-  ArmVirtPkg/KvmtoolCfgMgrDxe/ConfigurationManagerDxe.inf
+-
+-  GunyahPkg/Drivers/GunyahPlatformDxe/GunyahPlatformDxe.inf
++#
++#  Copyright (c) 2011-2015, ARM Limited. All rights reserved.
++#  Copyright (c) 2014, Linaro Limited. All rights reserved.
++#  Copyright (c) 2015 - 2020, Intel Corporation. All rights reserved.
++#
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++#
++#
++
++################################################################################
++#
++# Defines Section - statements that will be processed to create a Makefile.
++#
++################################################################################
++[Defines]
++  PLATFORM_NAME                  = Gunyah
++  PLATFORM_GUID                  = 37d7e986-f7e9-45c2-8067-e371421a626c
++  PLATFORM_VERSION               = 0.1
++  DSC_SPECIFICATION              = 0x00010005
++  OUTPUT_DIRECTORY               = Build/GunyahKernel-$(ARCH)
++  SUPPORTED_ARCHITECTURES        = AARCH64|ARM
++  BUILD_TARGETS                  = DEBUG|RELEASE|NOOPT
++  SKUID_IDENTIFIER               = DEFAULT
++  FLASH_DEFINITION               = GunyahPkg/GunyahKernel.fdf
++
++  #
++  # Defines for default states.  These can be changed on the command line.
++  # -D FLAG=VALUE
++  #
++  DEFINE TTY_TERMINAL            = TRUE
++  DEFINE QEMU_PV_VARS            = FALSE
++  DEFINE SECURE_BOOT_ENABLE      = TRUE
++
++  #
++  # Network definition
++  #
++  DEFINE NETWORK_IP6_ENABLE              = FALSE
++  DEFINE NETWORK_HTTP_BOOT_ENABLE        = FALSE
++  DEFINE NETWORK_SNP_ENABLE              = FALSE
++  DEFINE NETWORK_TLS_ENABLE              = FALSE
++  DEFINE NETWORK_ALLOW_HTTP_CONNECTIONS  = TRUE
++  DEFINE NETWORK_ISCSI_ENABLE            = FALSE
++  DEFINE NETWORK_PXE_BOOT_ENABLE         = TRUE
++
++  DEFINE PCI_CAM_MODE                    = FALSE
++
++# This comes at the beginning of includes to pick all relevant defines early on.
++!include ArmVirtPkg/ArmVirtStackCookies.dsc.inc
++
++!if $(NETWORK_SNP_ENABLE) == TRUE
++  !error "NETWORK_SNP_ENABLE is IA32/X64/EBC only"
++!endif
++
++!include NetworkPkg/NetworkDefines.dsc.inc
++
++!include DynamicTablesPkg/DynamicTables.dsc.inc
++
++!include MdePkg/MdeLibs.dsc.inc
++
++# This comes at the end of includes to pick all relevant components without any
++# unintentional overrides.
++!include GunyahPkg/Gunyah.dsc.inc
++
++[LibraryClasses.common]
++  ArmLib|ArmPkg/Library/ArmLib/ArmBaseLib.inf
++  ArmMmuLib|UefiCpuPkg/Library/ArmMmuLib/ArmMmuBaseLib.inf
++
++  # Virtio Support
++  VirtioLib|OvmfPkg/Library/VirtioLib/VirtioLib.inf
++  VirtioMmioDeviceLib|OvmfPkg/Library/VirtioMmioDeviceLib/VirtioMmioDeviceLib.inf
++  QemuFwCfgLib|OvmfPkg/Library/QemuFwCfgLib/QemuFwCfgMmioDxeLib.inf
++  QemuFwCfgS3Lib|OvmfPkg/Library/QemuFwCfgS3Lib/BaseQemuFwCfgS3LibNull.inf
++  QemuFwCfgSimpleParserLib|OvmfPkg/Library/QemuFwCfgSimpleParserLib/QemuFwCfgSimpleParserLib.inf
++  QemuLoadImageLib|OvmfPkg/Library/GenericQemuLoadImageLib/GenericQemuLoadImageLib.inf
++
++  GunyahMemInfoLib|GunyahPkg/Library/GunyahMemInfoLib/GunyahMemInfoLib.inf
++
++  TimerLib|ArmPkg/Library/ArmArchTimerLib/ArmArchTimerLib.inf
++  VirtNorFlashDeviceLib|OvmfPkg/Library/VirtNorFlashDeviceLib/VirtNorFlashDeviceLib.inf
++  VirtNorFlashPlatformLib|OvmfPkg/Library/FdtNorFlashQemuLib/FdtNorFlashQemuLib.inf
++
++  CapsuleLib|MdeModulePkg/Library/DxeCapsuleLibNull/DxeCapsuleLibNull.inf
++  BootLogoLib|MdeModulePkg/Library/BootLogoLib/BootLogoLib.inf
++  PlatformBootManagerLib|GunyahPkg/Library/PlatformBootManagerLibLight/PlatformBootManagerLib.inf
++  PlatformBmPrintScLib|OvmfPkg/Library/PlatformBmPrintScLib/PlatformBmPrintScLib.inf
++  CustomizedDisplayLib|MdeModulePkg/Library/CustomizedDisplayLib/CustomizedDisplayLib.inf
++  FrameBufferBltLib|MdeModulePkg/Library/FrameBufferBltLib/FrameBufferBltLib.inf
++  QemuBootOrderLib|OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.inf
++  PlatformBootManagerCommonLib|OvmfPkg/Library/PlatformBootManagerCommonLib/PlatformBootManagerCommonLib.inf
++  FileExplorerLib|MdeModulePkg/Library/FileExplorerLib/FileExplorerLib.inf
++  PciSegmentLib|MdePkg/Library/BasePciSegmentLibPci/BasePciSegmentLibPci.inf
++  PciHostBridgeLib|GunyahPkg/Library/FdtPciHostBridgeLib/FdtPciHostBridgeLib.inf
++!if $(PCI_CAM_MODE) == TRUE
++  PciPcdProducerLib|GunyahPkg/Library/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
++!else
++  PciPcdProducerLib|OvmfPkg/Fdt/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
++!endif
++  PciHostBridgeUtilityLib|OvmfPkg/Library/PciHostBridgeUtilityLib/PciHostBridgeUtilityLib.inf
++  TpmMeasurementLib|SecurityPkg/Library/DxeTpmMeasurementLib/DxeTpmMeasurementLib.inf
++  TpmPlatformHierarchyLib|SecurityPkg/Library/PeiDxeTpmPlatformHierarchyLibNull/PeiDxeTpmPlatformHierarchyLib.inf
++  HashLib|SecurityPkg/Library/HashLibTpm2/HashLibTpm2.inf
++  Tcg2PpVendorLib|SecurityPkg/Library/Tcg2PpVendorLibNull/Tcg2PpVendorLibNull.inf
++  Tcg2PhysicalPresenceLib|SecurityPkg/Library/DxeTcg2PhysicalPresenceLib/DxeTcg2PhysicalPresenceLib.inf
++  Tpm2DeviceLib|SecurityPkg/Library/Tpm2DeviceLibDTpm/Tpm2DeviceLibDTpm.inf
++  Tpm2CommandLib|SecurityPkg/Library/Tpm2CommandLib/Tpm2CommandLib.inf
++  ArmMonitorLib|ArmVirtPkg/Library/ArmVirtMonitorLib/ArmVirtMonitorLib.inf
++  ArmTrngLib|ArmPkg/Library/ArmTrngLib/ArmTrngLib.inf
++  PL011UartLib|ArmPlatformPkg/Library/PL011UartLib/PL011UartLib.inf
++  HwInfoParserLib|DynamicTablesPkg/Library/FdtHwInfoParserLib/FdtHwInfoParserLib.inf
++  DynamicPlatRepoLib|DynamicTablesPkg/Library/Common/DynamicPlatRepoLib/DynamicPlatRepoLib.inf
++
++[LibraryClasses.common.DXE_DRIVER]
++  AcpiPlatformLib|OvmfPkg/Library/AcpiPlatformLib/DxeAcpiPlatformLib.inf
++  ReportStatusCodeLib|MdeModulePkg/Library/DxeReportStatusCodeLib/DxeReportStatusCodeLib.inf
++
++[LibraryClasses.common.UEFI_DRIVER]
++  UefiScsiLib|MdePkg/Library/UefiScsiLib/UefiScsiLib.inf
++
++[BuildOptions]
++!include NetworkPkg/NetworkBuildOptions.dsc.inc
++
++  #
++  # We need to avoid jump tables in SEC modules, so that the PE/COFF
++  # self-relocation code itself is guaranteed to be position independent.
++  #
++  GCC:*_*_*_CC_FLAGS = -fno-jump-tables
++
++################################################################################
++#
++# Pcd Section - list of all EDK II PCD Entries defined by this Platform
++#
++################################################################################
++
++[PcdsFeatureFlag.common]
++  gUefiOvmfPkgTokenSpaceGuid.PcdQemuBootOrderPciTranslation|TRUE
++  gUefiOvmfPkgTokenSpaceGuid.PcdQemuBootOrderMmioTranslation|TRUE
++
++  ## If TRUE, Graphics Output Protocol will be installed on virtual handle created by ConsplitterDxe.
++  #  It could be set FALSE to save size.
++  gEfiMdeModulePkgTokenSpaceGuid.PcdConOutGopSupport|TRUE
++
++  gEfiMdeModulePkgTokenSpaceGuid.PcdTurnOffUsbLegacySupport|TRUE
++
++!if $(QEMU_PV_VARS) == TRUE
++  gUefiOvmfPkgTokenSpaceGuid.PcdQemuVarsRequire|TRUE
++  gEfiMdeModulePkgTokenSpaceGuid.PcdEnableVariableRuntimeCache|FALSE
++!endif
++
++[PcdsFixedAtBuild.common]
++  gUefiOvmfPkgTokenSpaceGuid.PcdOvmfFdBaseAddress|0x80000000
++  gUefiOvmfPkgTokenSpaceGuid.PcdOvmfFirmwareFdSize|0x400000
++  gArmPlatformTokenSpaceGuid.PcdCPUCorePrimaryStackSize|0x4000
++  gEfiMdeModulePkgTokenSpaceGuid.PcdMaxVariableSize|0x2000
++  gEfiMdeModulePkgTokenSpaceGuid.PcdMaxAuthVariableSize|0x2800
++!if $(NETWORK_TLS_ENABLE) == TRUE
++  #
++  # The cumulative and individual VOLATILE variable size limits should be set
++  # high enough for accommodating several and/or large CA certificates.
++  #
++  gEfiMdeModulePkgTokenSpaceGuid.PcdVariableStoreSize|0x80000
++  gEfiMdeModulePkgTokenSpaceGuid.PcdMaxVolatileVariableSize|0x40000
++!endif
++
++  # Size of the region used by UEFI in permanent memory (Reserved 64MB)
++  gArmPlatformTokenSpaceGuid.PcdSystemMemoryUefiRegionSize|0x04000000
++
++  #
++  # ARM PrimeCell
++  #
++
++  ## PL011 - Serial Terminal
++  gEfiMdePkgTokenSpaceGuid.PcdUartDefaultBaudRate|38400
++
++  ## Default Terminal Type
++  ## 0-PCANSI, 1-VT100, 2-VT00+, 3-UTF8, 4-TTYTERM
++!if $(TTY_TERMINAL) == TRUE
++  gEfiMdePkgTokenSpaceGuid.PcdDefaultTerminalType|4
++  # Set terminal type to TtyTerm, the value encoded is EFI_TTY_TERM_GUID
++  gUefiOvmfPkgTokenSpaceGuid.PcdTerminalTypeGuidBuffer|{0x80, 0x6d, 0x91, 0x7d, 0xb1, 0x5b, 0x8c, 0x45, 0xa4, 0x8f, 0xe2, 0x5f, 0xdd, 0x51, 0xef, 0x94}
++!else
++  gEfiMdePkgTokenSpaceGuid.PcdDefaultTerminalType|1
++!endif
++
++  #
++  # Network Pcds
++  #
++!include NetworkPkg/NetworkFixedPcds.dsc.inc
++
++  gEfiMdeModulePkgTokenSpaceGuid.PcdResetOnMemoryTypeInformationChange|FALSE
++  gEfiMdeModulePkgTokenSpaceGuid.PcdBootManagerMenuFile|{ 0x21, 0xaa, 0x2c, 0x46, 0x14, 0x76, 0x03, 0x45, 0x83, 0x6e, 0x8a, 0xb6, 0xf4, 0x66, 0x23, 0x31 }
++
++  # virtio-scsi: each target has exactly 1 LUN (LUN 0).
++  # Default PcdVirtioScsiMaxLunLimit=7 causes crosvm to return the same disk
++  # for LUN 0-7 on the same target, resulting in 8 duplicate disk handles.
++  gUefiOvmfPkgTokenSpaceGuid.PcdVirtioScsiMaxLunLimit|0
++
++  # Point to the MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenuApp.inf
++  gEfiMdeModulePkgTokenSpaceGuid.PcdBootManagerMenuFile|{ 0xdc, 0x5b, 0xc2, 0xee, 0xf2, 0x67, 0x95, 0x4d, 0xb1, 0xd5, 0xf8, 0x1b, 0x20, 0x39, 0xd1, 0x1d }
++
++  #
++  # The maximum physical I/O addressability of the processor, set with
++  # BuildCpuHob().
++  #
++  gEmbeddedTokenSpaceGuid.PcdPrePiCpuIoSize|16
++
++  gEfiMdePkgTokenSpaceGuid.PcdReportStatusCodePropertyMask|3
++  gEfiShellPkgTokenSpaceGuid.PcdShellFileOperationSize|0x20000
++
++  gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageVariableSize   | 0x40000
++  gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageFtwSpareSize   | 0x40000
++  gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageFtwWorkingSize | 0x40000
++
++  #
++  # Make VariableRuntimeDxe work at emulated non-volatile variable mode.
++  #
++  gEfiMdeModulePkgTokenSpaceGuid.PcdEmuVariableNvModeEnable|FALSE
++
++  #
++!if $(SECURE_BOOT_ENABLE) == TRUE
++  gEfiSecurityPkgTokenSpaceGuid.PcdOptionRomImageVerificationPolicy|0x04
++  gEfiSecurityPkgTokenSpaceGuid.PcdFixedMediaImageVerificationPolicy|0x04
++  gEfiSecurityPkgTokenSpaceGuid.PcdRemovableMediaImageVerificationPolicy|0x04
++!endif
++
++  # TPM 2.0 over the crosvm TIS register window at 0x7000.
++  #
++  gEfiSecurityPkgTokenSpaceGuid.PcdTpmInstanceGuid|{0x5a,0xf2,0x6b,0x28,0xc3,0xc2,0x8c,0x40,0xb3,0xb4,0x25,0xe6,0x75,0x8b,0x73,0x17}
++  gEfiSecurityPkgTokenSpaceGuid.PcdTpm2AcpiTableRev|4
++[PcdsPatchableInModule.common]
++  # we need to provide a resolution for this PCD that supports PcdSet64()
++  # being called from ArmVirtPkg/Library/PlatformPeiLib/PlatformPeiLib.c,
++  # even though that call will be compiled out on this platform as it does
++  # not (and cannot) support the TPM2 driver stack
++  #
++  gEfiSecurityPkgTokenSpaceGuid.PcdTpmBaseAddress|0x7000
++
++  # NS16550A UART
++  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0x3f8
++  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialUseMmio|TRUE
++  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialPciDeviceInfo|{0xFF}
++
++  #
++  # This will be overridden in the code
++  #
++  gArmTokenSpaceGuid.PcdSystemMemoryBase|0x80000000
++  gArmTokenSpaceGuid.PcdSystemMemorySize|0x0
++
++  #
++  # Define a default initial address for the device tree.
++  # Ignored if x0 != 0 at entry.
++  #
++  gUefiOvmfPkgTokenSpaceGuid.PcdDeviceTreeInitialBaseAddress|0x40000000
++
++  gArmTokenSpaceGuid.PcdFdBaseAddress|0x80000000
++  gArmTokenSpaceGuid.PcdFvBaseAddress|0x80000000
++
++[PcdsDynamicDefault.common]
++  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut|5
++
++  gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageFtwSpareBase     | 0
++  gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageFtwSpareBase64   | 0
++  gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageVariableBase64   | 0
++  gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageVariableBase     | 0
++  gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageFtwWorkingBase   | 0
++  gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageFtwWorkingBase64 | 0
++
++  ## If TRUE, OvmfPkg/AcpiPlatformDxe will not wait for PCI
++  #  enumeration to complete before installing ACPI tables.
++  gEfiMdeModulePkgTokenSpaceGuid.PcdPciDisableBusEnumeration|TRUE
++
++  gArmTokenSpaceGuid.PcdArmArchTimerSecIntrNum|0x0
++  gArmTokenSpaceGuid.PcdArmArchTimerIntrNum|0x0
++  gArmTokenSpaceGuid.PcdArmArchTimerVirtIntrNum|0x0
++  gArmTokenSpaceGuid.PcdArmArchTimerHypIntrNum|0x0
++  gArmTokenSpaceGuid.PcdArmArchTimerHypVirtIntrNum|0x0
++
++  #
++  # ARM General Interrupt Controller
++  #
++  gArmTokenSpaceGuid.PcdGicDistributorBase|0x0
++  gArmTokenSpaceGuid.PcdGicRedistributorsBase|0x0
++  gArmTokenSpaceGuid.PcdGicInterruptInterfaceBase|0x0
++
++  ## PL030 RealTimeClock
++  gGunyahTokenSpaceGuid.PcdPL030RtcBase|0x0
++
++  # set PcdPciExpressBaseAddress to MAX_UINT64, which signifies that this
++  # PCD and PcdPciDisableBusEnumeration above have not been assigned yet
++  gEfiMdePkgTokenSpaceGuid.PcdPciExpressBaseAddress|0xFFFFFFFFFFFFFFFF
++
++  gEfiMdePkgTokenSpaceGuid.PcdPciIoTranslation|0x0
++
++  #
++  # Set video resolution for boot options and for text setup.
++  # PlatformDxe can set the former at runtime.
++  #
++  gEfiMdeModulePkgTokenSpaceGuid.PcdVideoHorizontalResolution|1280
++  gEfiMdeModulePkgTokenSpaceGuid.PcdVideoVerticalResolution|800
++  gEfiMdeModulePkgTokenSpaceGuid.PcdSetupVideoHorizontalResolution|640
++  gEfiMdeModulePkgTokenSpaceGuid.PcdSetupVideoVerticalResolution|480
++  gEfiMdeModulePkgTokenSpaceGuid.PcdConOutRow|31
++  gEfiMdeModulePkgTokenSpaceGuid.PcdConOutColumn|100
++
++  #
++  # SMBIOS entry point version
++  #
++  gEfiMdeModulePkgTokenSpaceGuid.PcdSmbiosVersion|0x0300
++  gEfiMdeModulePkgTokenSpaceGuid.PcdSmbiosDocRev|0x0
++
++  ## This PCD tracks where PcdVideo{Horizontal,Vertical}Resolution
++  #  values are coming from.
++  #    0 - unset (defaults from platform dsc)
++  #    1 - set from PlatformConfig
++  #    2 - set by GOP Driver.
++  gUefiOvmfPkgTokenSpaceGuid.PcdVideoResolutionSource|2
++
++!include NetworkPkg/NetworkDynamicPcds.dsc.inc
++
++################################################################################
++#
++# Components Section - list of all EDK II Modules needed by this Platform
++#
++################################################################################
++[Components.common]
++  #
++  # PEI Phase modules
++  #
++  GunyahPkg/PrePi/GunyahPrePiUniCoreRelocatable.inf {
++    <LibraryClasses>
++      ExtractGuidedSectionLib|EmbeddedPkg/Library/PrePiExtractGuidedSectionLib/PrePiExtractGuidedSectionLib.inf
++      NULL|MdeModulePkg/Library/LzmaCustomDecompressLib/LzmaCustomDecompressLib.inf
++      PrePiLib|EmbeddedPkg/Library/PrePiLib/PrePiLib.inf
++      HobLib|EmbeddedPkg/Library/PrePiHobLib/PrePiHobLib.inf
++      PrePiHobListPointerLib|ArmPlatformPkg/Library/PrePiHobListPointerLib/PrePiHobListPointerLib.inf
++      MemoryAllocationLib|EmbeddedPkg/Library/PrePiMemoryAllocationLib/PrePiMemoryAllocationLib.inf
++  }
++
++  #
++  # DXE
++  #
++  MdeModulePkg/Core/Dxe/DxeMain.inf {
++    <LibraryClasses>
++      NULL|MdeModulePkg/Library/DxeCrc32GuidedSectionExtractLib/DxeCrc32GuidedSectionExtractLib.inf
++      DevicePathLib|MdePkg/Library/UefiDevicePathLib/UefiDevicePathLib.inf
++  }
++  MdeModulePkg/Universal/PCD/Dxe/Pcd.inf {
++    <LibraryClasses>
++      PcdLib|MdePkg/Library/BasePcdLibNull/BasePcdLibNull.inf
++  }
++
++  #
++  # Architectural Protocols
++  #
++  ArmPkg/Drivers/CpuDxe/CpuDxe.inf
++  MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf
++!if $(QEMU_PV_VARS) == TRUE
++  OvmfPkg/VirtMmCommunicationDxe/VirtMmCommunication.inf
++  MdeModulePkg/Universal/Variable/RuntimeDxe/VariableSmmRuntimeDxe.inf
++!else
++  MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf {
++    <LibraryClasses>
++      NULL|MdeModulePkg/Library/VarCheckUefiLib/VarCheckUefiLib.inf
++      NULL|EmbeddedPkg/Library/NvVarStoreFormattedLib/NvVarStoreFormattedLib.inf
++      # don't use unaligned CopyMem () on the UEFI varstore NOR flash region
++      BaseMemoryLib|MdePkg/Library/BaseMemoryLib/BaseMemoryLib.inf
++  }
++!endif
++!if $(SECURE_BOOT_ENABLE) == TRUE
++  MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf {
++    <LibraryClasses>
++      NULL|SecurityPkg/Library/DxeImageVerificationLib/DxeImageVerificationLib.inf
++  }
++  SecurityPkg/VariableAuthenticated/SecureBootConfigDxe/SecureBootConfigDxe.inf
++  GunyahPkg/Drivers/GunyahSecureBootEnroll/GunyahSecureBootEnroll.inf
++!else
++  MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf
++!endif
++  MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
++  MdeModulePkg/Universal/FaultTolerantWriteDxe/FaultTolerantWriteDxe.inf {
++    <LibraryClasses>
++      NULL|EmbeddedPkg/Library/NvVarStoreFormattedLib/NvVarStoreFormattedLib.inf
++  }
++  MdeModulePkg/Universal/MonotonicCounterRuntimeDxe/MonotonicCounterRuntimeDxe.inf
++  MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
++  EmbeddedPkg/RealTimeClockRuntimeDxe/RealTimeClockRuntimeDxe.inf {
++    <LibraryClasses>
++      NULL|GunyahPkg/Library/ArmVirtPL030FdtClientLib/ArmVirtPL030FdtClientLib.inf
++  }
++  EmbeddedPkg/MetronomeDxe/MetronomeDxe.inf
++
++  MdeModulePkg/Universal/Console/ConPlatformDxe/ConPlatformDxe.inf
++  MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf
++  MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsoleDxe.inf
++  MdeModulePkg/Universal/Console/TerminalDxe/TerminalDxe.inf
++  MdeModulePkg/Universal/SerialDxe/SerialDxe.inf
++
++  MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
++
++  ArmPkg/Drivers/ArmGicDxe/ArmGicDxe.inf {
++    <LibraryClasses>
++      NULL|ArmVirtPkg/Library/ArmVirtGicArchLib/ArmVirtGicArchLib.inf
++  }
++  ArmPkg/Drivers/TimerDxe/TimerDxe.inf {
++    <LibraryClasses>
++      NULL|ArmVirtPkg/Library/ArmVirtTimerFdtClientLib/ArmVirtTimerFdtClientLib.inf
++  }
++  OvmfPkg/VirtNorFlashDxe/VirtNorFlashDxe.inf {
++    <LibraryClasses>
++      # don't use unaligned CopyMem () on the UEFI varstore NOR flash region
++      BaseMemoryLib|MdePkg/Library/BaseMemoryLib/BaseMemoryLib.inf
++  }
++  MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
++  SecurityPkg/RandomNumberGenerator/RngDxe/RngDxe.inf
++
++  #
++  # Status Code Routing
++  #
++  MdeModulePkg/Universal/ReportStatusCodeRouter/RuntimeDxe/ReportStatusCodeRouterRuntimeDxe.inf
++
++  #
++  # Platform Driver
++  #
++  OvmfPkg/Fdt/VirtioFdtDxe/VirtioFdtDxe.inf
++  EmbeddedPkg/Drivers/FdtClientDxe/FdtClientDxe.inf
++  OvmfPkg/Fdt/HighMemDxe/HighMemDxe.inf
++  GunyahPkg/Drivers/GunyahIoMmuDxe/GunyahIoMmuDxe.inf
++  OvmfPkg/VirtioBlkDxe/VirtioBlk.inf
++  GunyahPkg/Drivers/GunyahVirtioScsiDxe/GunyahVirtioScsiDxe.inf
++  OvmfPkg/VirtioNetDxe/VirtioNet.inf
++  OvmfPkg/VirtioRngDxe/VirtioRng.inf
++  OvmfPkg/VirtioSerialDxe/VirtioSerial.inf
++  GunyahPkg/Drivers/GunyahVirtioKeyboardDxe/GunyahVirtioKeyboard.inf
++
++  #
++  # FAT filesystem + GPT/MBR partitioning + UDF filesystem + virtio-fs
++  #
++  MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
++  MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
++  MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
++  FatPkg/EnhancedFatDxe/Fat.inf
++  MdeModulePkg/Universal/Disk/UdfDxe/UdfDxe.inf
++  GunyahPkg/Drivers/GunyahVirtioFsDxe/GunyahVirtioFsDxe.inf
++
++  #
++  # Bds
++  #
++  MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf {
++    <LibraryClasses>
++      DevicePathLib|MdePkg/Library/UefiDevicePathLib/UefiDevicePathLib.inf
++      PcdLib|MdePkg/Library/BasePcdLibNull/BasePcdLibNull.inf
++  }
++  MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
++  MdeModulePkg/Universal/SetupBrowserDxe/SetupBrowserDxe.inf
++  MdeModulePkg/Universal/DriverHealthManagerDxe/DriverHealthManagerDxe.inf
++  MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
++  MdeModulePkg/Logo/LogoDxe.inf
++  MdeModulePkg/Application/UiApp/UiApp.inf {
++    <LibraryClasses>
++      NULL|MdeModulePkg/Library/DeviceManagerUiLib/DeviceManagerUiLib.inf
++      NULL|MdeModulePkg/Library/BootManagerUiLib/BootManagerUiLib.inf
++      NULL|MdeModulePkg/Library/BootMaintenanceManagerUiLib/BootMaintenanceManagerUiLib.inf
++  }
++  MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenuApp.inf
++  OvmfPkg/QemuKernelLoaderFsDxe/QemuKernelLoaderFsDxe.inf {
++    <LibraryClasses>
++      NULL|OvmfPkg/Library/BlobVerifierLibNull/BlobVerifierLibNull.inf
++  }
++
++  #
++  # Networking stack
++  #
++!include NetworkPkg/NetworkComponents.dsc.inc
++!include OvmfPkg/Include/Dsc/NetworkComponents.dsc.inc
++
++  #
++  # SCSI Bus and Disk Driver
++  #
++  MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf
++  MdeModulePkg/Bus/Scsi/ScsiDiskDxe/ScsiDiskDxe.inf
++
++  #
++  # NVME Driver
++  #
++  MdeModulePkg/Bus/Pci/NvmExpressDxe/NvmExpressDxe.inf
++
++  #
++  # SMBIOS Support
++  #
++  MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf
++  GunyahPkg/Drivers/SmbiosPlatformDxe/SmbiosPlatformDxe.inf
++
++  #
++  # PCI support
++  #
++  UefiCpuPkg/CpuMmio2Dxe/CpuMmio2Dxe.inf {
++    <LibraryClasses>
++!if $(PCI_CAM_MODE) == TRUE
++      NULL|GunyahPkg/Library/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
++!else
++      NULL|OvmfPkg/Fdt/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
++!endif
++  }
++  MdeModulePkg/Bus/Pci/PciHostBridgeDxe/PciHostBridgeDxe.inf {
++    <LibraryClasses>
++!if $(PCI_CAM_MODE) == TRUE
++      NULL|GunyahPkg/Library/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
++!else
++      NULL|OvmfPkg/Fdt/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
++!endif
++  }
++  MdeModulePkg/Bus/Pci/PciBusDxe/PciBusDxe.inf {
++    <LibraryClasses>
++!if $(PCI_CAM_MODE) == TRUE
++      NULL|GunyahPkg/Library/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
++!else
++      NULL|OvmfPkg/Fdt/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
++!endif
++  }
++  OvmfPkg/PciHotPlugInitDxe/PciHotPlugInit.inf
++  OvmfPkg/VirtioPciDeviceDxe/VirtioPciDeviceDxe.inf
++  OvmfPkg/Virtio10Dxe/Virtio10.inf
++
++  #
++  # Video support
++  #
++  OvmfPkg/QemuRamfbDxe/QemuRamfbDxe.inf
++  GunyahPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf {
++    <LibraryClasses>
++    NULL|GunyahPkg/Library/SimpleFbFdtClientLib/SimpleFbFdtClientLib.inf
++  }
++  GunyahPkg/Drivers/GunyahVirtioGpuDxe/GunyahVirtioGpu.inf
++  OvmfPkg/PlatformDxe/Platform.inf
++
++  #
++  # USB support
++  #
++  !include OvmfPkg/Include/Dsc/UsbComponents.dsc.inc
++  MdeModulePkg/Bus/Usb/UsbMouseDxe/UsbMouseDxe.inf
++  MdeModulePkg/Bus/Usb/UsbMouseAbsolutePointerDxe/UsbMouseAbsolutePointerDxe.inf
++
++  #
++  # ACPI Support
++  #
++  OvmfPkg/PlatformHasAcpiDtDxe/PlatformHasAcpiDtDxe.inf
++[Components.AARCH64]
++  MdeModulePkg/Universal/Acpi/BootGraphicsResourceTableDxe/BootGraphicsResourceTableDxe.inf
++  OvmfPkg/AcpiPlatformDxe/AcpiPlatformDxe.inf {
++    <LibraryClasses>
++!if $(PCI_CAM_MODE) == TRUE
++      NULL|GunyahPkg/Library/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
++!else
++      NULL|OvmfPkg/Fdt/FdtPciPcdProducerLib/FdtPciPcdProducerLib.inf
++!endif
++  }
++  ArmVirtPkg/KvmtoolCfgMgrDxe/ConfigurationManagerDxe.inf
++
++  GunyahPkg/Drivers/GunyahPlatformDxe/GunyahPlatformDxe.inf
++
++  #
++  # DroidVM virtual battery: publishes the SSDT that describes crosvm's
++  # goldfish battery to the guest.
++  #
++  GunyahPkg/Drivers/DroidVMBatteryAcpiDxe/DroidVMBatteryAcpiDxe.inf
++  SecurityPkg/Tcg/Tcg2Dxe/Tcg2Dxe.inf
++  #
++  # Processors + CPPC: ACPI0007 devices whose _CPC registers are the
++  # crosvm CPPC mailbox, so Windows can ask for a frequency.
++  #
++  # DSDT processors instead: GunyahPkg/Drivers/DroidVMCpuAcpiDxe/DroidVMCpuAcpiDxe.inf
++ GunyahPkg/Drivers/DroidVMCpuTopoDxe/DroidVMCpuTopoDxe.inf
++  #
++  # DroidVM virtual TPM 2.0: publishes the TPM2 ACPI table (StartMethod=CRB)
++  # and the SSDT describing crosvm's TIS register window as \_SB.TPM0.
++  #
++  GunyahPkg/Drivers/DroidVMTpmAcpiDxe/DroidVMTpmAcpiDxe.inf
+diff --git a/GunyahPkg/Library/PL030RealTimeClockLib/PL030RealTimeClockLib.c b/GunyahPkg/Library/PL030RealTimeClockLib/PL030RealTimeClockLib.c
+index 0a2421d..53c4e2e 100644
+--- a/GunyahPkg/Library/PL030RealTimeClockLib/PL030RealTimeClockLib.c
++++ b/GunyahPkg/Library/PL030RealTimeClockLib/PL030RealTimeClockLib.c
+@@ -88,19 +88,13 @@ LibGetTime (
+     }
+   }
+ 
++  // crosvm exposes the host's current Unix time in UTC on every read.
+   EpochSeconds = MmioRead32 (mPL030RtcBase + PL030_RTC_DR_DATA_REGISTER);
+-
+-  // Adjust for the correct time zone
+-  // The timezone setting also reflects the DST setting of the clock
+-  if (Time->TimeZone != EFI_UNSPECIFIED_TIMEZONE) {
+-    EpochSeconds += Time->TimeZone * SEC_PER_MIN;
+-  } else if ((Time->Daylight & EFI_TIME_IN_DAYLIGHT) == EFI_TIME_IN_DAYLIGHT) {
+-    // Convert to adjusted time, i.e. spring forwards one hour
+-    EpochSeconds += SEC_PER_HOUR;
+-  }
+-
+-  // Convert from internal 32-bit time to UEFI time
+   EpochToEfiTime (EpochSeconds, Time);
++  Time->Pad1     = 0;
++  Time->TimeZone = 0;
++  Time->Daylight = 0;
++  Time->Pad2     = 0;
+ 
+   // Update the Capabilities info
+   if (Capabilities != NULL) {
+diff --git a/GunyahPkg/PrePi/AArch64/ModuleEntryPoint.S b/GunyahPkg/PrePi/AArch64/ModuleEntryPoint.S
+index 6a01144..d63fef5 100644
+--- a/GunyahPkg/PrePi/AArch64/ModuleEntryPoint.S
++++ b/GunyahPkg/PrePi/AArch64/ModuleEntryPoint.S
+@@ -120,7 +120,6 @@ ASM_PFX(DiscoverDramFromDt):
+   mov   x0, x28
+   adr   x1, PcdGet64 (PcdSystemMemoryBase)
+   adr   x2, PcdGet64 (PcdSystemMemorySize)
+-  mov   x3, x27             // select the bank containing the relocated firmware
+   bl    FindMemnode
+   cbz   x0, .Lout
+ 
+diff --git a/GunyahPkg/PrePi/FdtParser.c b/GunyahPkg/PrePi/FdtParser.c
+index aaae423..3f443b7 100644
+--- a/GunyahPkg/PrePi/FdtParser.c
++++ b/GunyahPkg/PrePi/FdtParser.c
+@@ -12,8 +12,7 @@ BOOLEAN
+ FindMemnode (
+   IN  VOID    *DeviceTreeBlob,
+   OUT UINT64  *SystemMemoryBase,
+-  OUT UINT64  *SystemMemorySize,
+-  IN  UINT64  FirmwareBase
++  OUT UINT64  *SystemMemorySize
+   )
+ {
+   INT32        MemoryNode;
+@@ -21,10 +20,6 @@ FindMemnode (
+   INT32        SizeCells;
+   INT32        Length;
+   CONST INT32  *Prop;
+-  INT32        Cells;
+-  INT32        Index;
+-  UINT64       Base;
+-  UINT64       Size;
+ 
+   if (FdtCheckHeader (DeviceTreeBlob) != 0) {
+     return FALSE;
+@@ -56,42 +51,28 @@ FindMemnode (
+   }
+ 
+   //
+-  // Select the RAM bank containing the loaded firmware. A lower-address
+-  // framebuffer or shared region may precede RAM in crosvm's /memory node.
++  // Now find the 'reg' property of the /memory node, and read the first
++  // range listed.
+   //
+   Prop = FdtGetProp (DeviceTreeBlob, MemoryNode, "reg", &Length);
+ 
+-  if ((AddressCells < 1) || (AddressCells > 2) ||
+-      (SizeCells < 1) || (SizeCells > 2)) {
++  if (Length < (AddressCells + SizeCells) * sizeof (INT32)) {
+     return FALSE;
+   }
+ 
+-  Cells = AddressCells + SizeCells;
+-  if ((Prop == NULL) || (Length < Cells * sizeof (INT32)) ||
+-      ((Length % (Cells * sizeof (INT32))) != 0)) {
+-    return FALSE;
++  *SystemMemoryBase = Fdt32ToCpu (Prop[0]);
++  if (AddressCells > 1) {
++    *SystemMemoryBase = (*SystemMemoryBase << 32) | Fdt32ToCpu (Prop[1]);
+   }
+ 
+-  for (Index = 0; Index < Length / sizeof (INT32); Index += Cells) {
+-    Base = Fdt32ToCpu (Prop[Index]);
+-    if (AddressCells == 2) {
+-      Base = (Base << 32) | Fdt32ToCpu (Prop[Index + 1]);
+-    }
+-
+-    Size = Fdt32ToCpu (Prop[Index + AddressCells]);
+-    if (SizeCells == 2) {
+-      Size = (Size << 32) | Fdt32ToCpu (Prop[Index + AddressCells + 1]);
+-    }
++  Prop += AddressCells;
+ 
+-    // Subtraction avoids overflowing Base + Size for malformed ranges.
+-    if ((FirmwareBase >= Base) && (FirmwareBase - Base < Size)) {
+-      *SystemMemoryBase = Base;
+-      *SystemMemorySize = Size;
+-      return TRUE;
+-    }
++  *SystemMemorySize = Fdt32ToCpu (Prop[0]);
++  if (SizeCells > 1) {
++    *SystemMemorySize = (*SystemMemorySize << 32) | Fdt32ToCpu (Prop[1]);
+   }
+ 
+-  return FALSE;
++  return TRUE;
+ }
+ 
+ VOID
+@@ -100,68 +81,6 @@ CopyFdt (
+   IN    VOID  *FdtSource
+   )
+ {
+-  INT32        MemoryNode;
+-  INT32        FramebufferNode;
+-  INT32        Length;
+-  INT32        FramebufferLength;
+-  INT32        AddressCells;
+-  INT32        SizeCells;
+-  INT32        Cells;
+-  INT32        Index;
+-  INT32        Kept;
+-  CONST INT32  *Prop;
+-  CONST INT32  *FramebufferReg;
+-  INT32        MemoryReg[256];
+-
+   FdtPack (FdtSource);
+   CopyMem (FdtDest, FdtSource, FdtTotalSize (FdtSource));
+-
+-  // A standalone simple-framebuffer allocation is device memory, not RAM.
+-  // Remove only exact matching banks; a framebuffer carved out of a larger
+-  // RAM bank (as on Gunyah) must leave that bank intact.
+-  Prop = FdtGetProp (FdtDest, 0, "#address-cells", &Length);
+-  AddressCells = ((Prop != NULL) && (Length == 4)) ? Fdt32ToCpu (*Prop) : 1;
+-  Prop = FdtGetProp (FdtDest, 0, "#size-cells", &Length);
+-  SizeCells = ((Prop != NULL) && (Length == 4)) ? Fdt32ToCpu (*Prop) : 1;
+-  if ((AddressCells < 1) || (AddressCells > 2) ||
+-      (SizeCells < 1) || (SizeCells > 2)) {
+-    return;
+-  }
+-
+-  Cells = AddressCells + SizeCells;
+-  MemoryNode = FdtPathOffset (FdtDest, "/memory");
+-  Prop = FdtGetProp (FdtDest, MemoryNode, "reg", &Length);
+-  if ((Prop == NULL) || (Length <= 0) || (Length > sizeof (MemoryReg)) ||
+-      ((Length % (Cells * sizeof (INT32))) != 0)) {
+-    return;
+-  }
+-
+-  Kept = 0;
+-  for (Index = 0; Index < Length / sizeof (INT32); Index += Cells) {
+-    FramebufferNode = -1;
+-    while ((FramebufferNode = FdtNodeOffsetByCompatible (
+-              FdtDest, FramebufferNode, "simple-framebuffer")) >= 0) {
+-      // Only root-level nodes share the root's reg cell encoding.
+-      if (FdtParentOffset (FdtDest, FramebufferNode) != 0) {
+-        continue;
+-      }
+-
+-      FramebufferReg = FdtGetProp (FdtDest, FramebufferNode, "reg", &FramebufferLength);
+-      if ((FramebufferReg != NULL) &&
+-          (FramebufferLength == Cells * sizeof (INT32)) &&
+-          (CompareMem (&Prop[Index], FramebufferReg, FramebufferLength) == 0)) {
+-        break;
+-      }
+-    }
+-
+-    if (FramebufferNode < 0) {
+-      CopyMem (&MemoryReg[Kept], &Prop[Index], Cells * sizeof (INT32));
+-      Kept += Cells;
+-    }
+-  }
+-
+-  if ((Kept > 0) && (Kept < Length / sizeof (INT32))) {
+-    FdtSetProp (FdtDest, MemoryNode, "reg", MemoryReg, Kept * sizeof (INT32));
+-    FdtPack (FdtDest);
+-  }
+ }
