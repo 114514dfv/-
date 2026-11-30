@@ -1,0 +1,104 @@
+diff --git a/d3d11-device-check.c b/d3d11-device-check.c
+new file mode 100644
+index 0000000..b8ed030
+--- /dev/null
++++ b/d3d11-device-check.c
+@@ -0,0 +1,24 @@
++#define COBJMACROS
++#include <d3d11.h>
++#include <inttypes.h>
++#include <stdio.h>
++
++static HRESULT probe(D3D_DRIVER_TYPE type, const char* name) {
++    const D3D_FEATURE_LEVEL requested[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
++    D3D_FEATURE_LEVEL selected = 0;
++    ID3D11Device* device = NULL;
++    ID3D11DeviceContext* context = NULL;
++    HRESULT result = D3D11CreateDevice(NULL, type, NULL, 0, requested, 2, D3D11_SDK_VERSION,
++                                       &device, &selected, &context);
++    printf("%s: HRESULT=0x%08" PRIx32 " feature_level=0x%04x\n", name,
++           (uint32_t)result, (unsigned)selected);
++    if (context != NULL) ID3D11DeviceContext_Release(context);
++    if (device != NULL) ID3D11Device_Release(device);
++    return result;
++}
++
++int main(void) {
++    const HRESULT hardware = probe(D3D_DRIVER_TYPE_HARDWARE, "D3D11 hardware");
++    probe(D3D_DRIVER_TYPE_WARP, "D3D11 software WARP");
++    return FAILED(hardware);
++}
+diff --git a/d3d11-size-check.c b/d3d11-size-check.c
+new file mode 100644
+index 0000000..90e20f7
+--- /dev/null
++++ b/d3d11-size-check.c
+@@ -0,0 +1,68 @@
++#define COBJMACROS
++#include <windows.h>
++#include <d3d11.h>
++#include <dxgi.h>
++#include <stdio.h>
++#include <inttypes.h>
++
++static void test_size(ID3D11Device *device, ID3D11DeviceContext *context, UINT w, UINT h) {
++    D3D11_TEXTURE2D_DESC desc = {
++        .Width=w, .Height=h, .MipLevels=1, .ArraySize=1, .Format=DXGI_FORMAT_B8G8R8A8_UNORM,
++        .SampleDesc={1,0}, .Usage=D3D11_USAGE_DEFAULT, .BindFlags=D3D11_BIND_RENDER_TARGET
++    };
++    ID3D11Texture2D *color=NULL, *staging=NULL;
++    ID3D11RenderTargetView *view=NULL;
++    HRESULT hr=ID3D11Device_CreateTexture2D(device,&desc,NULL,&color);
++    const char *step="color buffer";
++    if (SUCCEEDED(hr)) {
++        step="render target view";
++        hr=ID3D11Device_CreateRenderTargetView(device,(ID3D11Resource *)color,NULL,&view);
++    }
++    if (SUCCEEDED(hr)) {
++        desc.Usage=D3D11_USAGE_STAGING; desc.BindFlags=0; desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
++        step="readback buffer";
++        hr=ID3D11Device_CreateTexture2D(device,&desc,NULL,&staging);
++    }
++    if (SUCCEEDED(hr)) {
++        const float pixel[4]={0,0.5f,1,1};
++        ID3D11DeviceContext_ClearRenderTargetView(context,view,pixel);
++        ID3D11DeviceContext_CopyResource(context,(ID3D11Resource *)staging,(ID3D11Resource *)color);
++        D3D11_MAPPED_SUBRESOURCE mapped;
++        step="readback";
++        hr=ID3D11DeviceContext_Map(context,(ID3D11Resource *)staging,0,D3D11_MAP_READ,0,&mapped);
++        if (SUCCEEDED(hr)) {
++            const unsigned char *data=mapped.pData;
++            if (data[0]!=255 || data[2]!=0 || data[3]!=255) hr=E_FAIL;
++            ID3D11DeviceContext_Unmap(context,(ID3D11Resource *)staging,0);
++        }
++    }
++    printf("%ux%u: %s 0x%08" PRIx32 "\n",w,h,FAILED(hr)?step:"render and readback passed",(uint32_t)hr);
++    if (view) ID3D11RenderTargetView_Release(view);
++    if (staging) ID3D11Texture2D_Release(staging);
++    if (color) ID3D11Texture2D_Release(color);
++}
++int main(void) {
++    const D3D_FEATURE_LEVEL levels[]={D3D_FEATURE_LEVEL_11_1,D3D_FEATURE_LEVEL_11_0};
++    D3D_FEATURE_LEVEL level=0;
++    ID3D11Device *device=NULL;
++    ID3D11DeviceContext *context=NULL;
++    HRESULT hr=D3D11CreateDevice(NULL,D3D_DRIVER_TYPE_HARDWARE,NULL,0,levels,2,D3D11_SDK_VERSION,&device,&level,&context);
++    printf("D3D11 hardware create 0x%08" PRIx32 " level 0x%04x\n",(uint32_t)hr,(unsigned)level);
++    if (FAILED(hr)) return 1;
++    IDXGIDevice *dxgi=NULL;
++    IDXGIAdapter *adapter=NULL;
++    if (SUCCEEDED(ID3D11Device_QueryInterface(device,&IID_IDXGIDevice,(void **)&dxgi)) &&
++        SUCCEEDED(IDXGIDevice_GetAdapter(dxgi,&adapter))) {
++        DXGI_ADAPTER_DESC a;
++        if (SUCCEEDED(IDXGIAdapter_GetDesc(adapter,&a)))
++            printf("Adapter vendor 0x%x device 0x%x\n",a.VendorId,a.DeviceId);
++    }
++    if (adapter) IDXGIAdapter_Release(adapter);
++    if (dxgi) IDXGIDevice_Release(dxgi);
++    static const UINT sizes[][2]={{1280,720},{1920,1080},{2376,1080},{2560,1440},{3840,2160}};
++    for (size_t i=0;i<sizeof(sizes)/sizeof(*sizes);++i)
++        test_size(device,context,sizes[i][0],sizes[i][1]);
++    ID3D11DeviceContext_Release(context);
++    ID3D11Device_Release(device);
++    return 0;
++}
