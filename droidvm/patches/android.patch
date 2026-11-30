@@ -1,0 +1,1733 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index c20ddf5..88abfa5 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -40,7 +40,7 @@ val gitShortSha = runGit("rev-parse", "--short", "HEAD")
+ val gitDescribe = (runGitOrNull("describe", "--long", "--tags", "--exclude=dev")
+     ?: "0.0.0-$gitCommitCount-g$gitShortSha")
+     .removePrefix("v").removePrefix("V")
+-val generatedVersionName: String = if (gitDescribe.matches(Regex(".*-0-g[0-9a-f]+$"))) {
++val gitVersionName: String = if (gitDescribe.matches(Regex(".*-0-g[0-9a-f]+$"))) {
+     gitDescribe.replace(Regex("-0-g[0-9a-f]+$"), "")
+ } else {
+     gitDescribe
+@@ -48,7 +48,17 @@ val generatedVersionName: String = if (gitDescribe.matches(Regex(".*-0-g[0-9a-f]
+         .replace("-", ".")
+ }
+ 
+-val generatedVersionCode: Int = gitCommitCount * 10
++val gitVersionCode = gitCommitCount * 10
++val generatedVersionName = providers.gradleProperty("droidvmVersionName").orNull
++    ?.also { require(it.isNotBlank()) { "droidvmVersionName must not be blank" } }
++    ?: gitVersionName
++val generatedVersionCode = providers.gradleProperty("droidvmVersionCode").orNull
++    ?.let { value ->
++        requireNotNull(value.toIntOrNull()?.takeIf { it >= gitVersionCode }) {
++            "droidvmVersionCode must be an integer at least $gitVersionCode"
++        }
++    }
++    ?: gitVersionCode
+ 
+ val webUiNativeRoot = layout.buildDirectory.dir("intermediates/webui_native")
+ val webUiAssetsCpp = layout.buildDirectory.file("generated/webui/webui_assets.cpp")
+@@ -58,6 +68,12 @@ println("Version code: $generatedVersionCode")
+ 
+ android {
+     namespace = "cn.classfun.droidvm"
++    providers.gradleProperty("droidvmWinPeAssetsDir").orNull?.let { directory ->
++        val assets = rootProject.file(directory)
++        val iso = assets.resolve("windows-builder/winpe-arm64.iso")
++        require(iso.isFile && iso.length() > 0) { "Missing ARM64 WinPE ISO: $iso" }
++        sourceSets.getByName("main").assets.srcDir(assets)
++    }
+     compileSdk {
+         version = release(37) {
+         }
+@@ -77,7 +93,7 @@ android {
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+         ndk {
+-            abiFilters += listOf("arm64-v8a", "x86_64")
++            abiFilters += listOf("arm64-v8a")
+         }
+         externalNativeBuild {
+             cmake {
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 5d5c5a1..b662598 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -70,6 +70,11 @@
+             android:theme="@style/Theme.DroidVM.NoActionBar"
+             android:windowSoftInputMode="adjustNothing" />
+ 
++        <activity
++            android:name=".ui.vm.windows.WindowsVmActivity"
++            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"
++            android:exported="false" />
++
+         <activity
+             android:name=".ui.vm.edit.VMEditActivity"
+             android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"
+diff --git a/app/src/main/cpp/CMakeLists.txt b/app/src/main/cpp/CMakeLists.txt
+index 89fa9e3..b3beab0 100644
+--- a/app/src/main/cpp/CMakeLists.txt
++++ b/app/src/main/cpp/CMakeLists.txt
+@@ -106,6 +106,12 @@ set(LIBVNCSERVER_INSTALL OFF CACHE BOOL "" FORCE)
+ set(WITH_OPENSSL  ON  CACHE BOOL "" FORCE)
+ set(WITH_GCRYPT   OFF CACHE BOOL "" FORCE)
+ set(WITH_GNUTLS   OFF CACHE BOOL "" FORCE)
++# Cross-built libjpeg-turbo for arm64-v8a (VNC Tight/JPEG encoding).
++if(EXISTS "/root/libjpeg-turbo-android/install/lib/libjpeg.a")
++    set(JPEG_LIBRARY "/root/libjpeg-turbo-android/install/lib/libjpeg.a" CACHE FILEPATH "" FORCE)
++    set(JPEG_INCLUDE_DIR "/root/libjpeg-turbo-android/install/include" CACHE PATH "" FORCE)
++    set(JPEG_INCLUDE_DIRS "/root/libjpeg-turbo-android/install/include")
++endif()
+ set(WITH_JPEG     ON  CACHE BOOL "" FORCE)
+ set(WITH_PNG      ON  CACHE BOOL "" FORCE)
+ set(WITH_SDL      OFF CACHE BOOL "" FORCE)
+diff --git a/app/src/main/java/cn/classfun/droidvm/DroidVMApp.java b/app/src/main/java/cn/classfun/droidvm/DroidVMApp.java
+index fb2a216..8f6b47b 100644
+--- a/app/src/main/java/cn/classfun/droidvm/DroidVMApp.java
++++ b/app/src/main/java/cn/classfun/droidvm/DroidVMApp.java
+@@ -9,6 +9,7 @@ import android.util.Log;
+ import com.google.android.material.color.DynamicColors;
+ 
+ import cn.classfun.droidvm.lib.daemon.DaemonConnection;
++import cn.classfun.droidvm.lib.daemon.HostBattery;
+ import cn.classfun.droidvm.lib.daemon.VMEventHandler;
+ import cn.classfun.droidvm.lib.store.base.DataStore;
+ import cn.classfun.droidvm.lib.store.disk.DiskStore;
+@@ -25,6 +26,7 @@ public final class DroidVMApp extends Application {
+     @Override
+     public void onCreate() {
+         super.onCreate();
++        HostBattery.start(this);
+         cn.classfun.droidvm.lib.daemon.HugePageOperationClient.initialize(this);
+         cn.classfun.droidvm.lib.daemon.HostPreferencesClient.initialize(this);
+         cn.classfun.droidvm.lib.daemon.UsbAcmClient.initialize(this);
+diff --git a/app/src/main/java/cn/classfun/droidvm/lib/data/QcomChipName.java b/app/src/main/java/cn/classfun/droidvm/lib/data/QcomChipName.java
+index 1355e76..55d4a86 100644
+--- a/app/src/main/java/cn/classfun/droidvm/lib/data/QcomChipName.java
++++ b/app/src/main/java/cn/classfun/droidvm/lib/data/QcomChipName.java
+@@ -23,6 +23,7 @@ import org.xmlpull.v1.XmlPullParser;
+ 
+ import java.io.File;
+ import java.util.HashMap;
++import java.util.Locale;
+ import java.util.Map;
+ 
+ import cn.classfun.droidvm.R;
+@@ -105,16 +106,16 @@ public final class QcomChipName {
+         return null;
+     }
+ 
+-    @SuppressWarnings("ReplaceAllNonRegex")
+     public String lookupChipName(String soc) {
+         if (chips == null)
+             throw new IllegalStateException("Chips not loaded");
+-        soc = soc.replaceAll("-", "");
+-        soc = soc.replaceAll("_", "");
+-        soc = soc.replaceAll(" ", "");
+-        if (chips.containsKey(soc))
+-            return chips.get(soc);
+-        return soc;
++        var original = soc.trim();
++        var key = original.replace("-", "").replace("_", "").replace(" ", "")
++            .toUpperCase(Locale.ROOT);
++        var name = chips.get(key);
++        if (name == null && key.startsWith("QUALCOMM"))
++            name = chips.get(key.substring("QUALCOMM".length()));
++        return name == null ? original : name;
+     }
+ 
+     @NonNull
+diff --git a/app/src/main/java/cn/classfun/droidvm/lib/store/vm/BootConfig.java b/app/src/main/java/cn/classfun/droidvm/lib/store/vm/BootConfig.java
+index 710237c..91d99cc 100644
+--- a/app/src/main/java/cn/classfun/droidvm/lib/store/vm/BootConfig.java
++++ b/app/src/main/java/cn/classfun/droidvm/lib/store/vm/BootConfig.java
+@@ -158,6 +158,30 @@ public final class BootConfig {
+         uefi().set("vars_enabled", enabled);
+     }
+ 
++    /**
++     * Secure boot: the DroidVM firmware verifies the boot chain before handing
++     * off to the guest. Needs the firmware that carries the measurement code.
++     */
++    public boolean isSecureBoot() {
++        return item.optBoolean("secureboot", false);
++    }
++
++    public void setSecureBoot(boolean enabled) {
++        item.set("secureboot", enabled);
++    }
++
++    /**
++     * TPM 2.0: crosvm runs an in-process libtpms backend on the TIS register
++     * window the firmware describes, so the guest sees a real TPM.
++     */
++    public boolean isTpm() {
++        return item.optBoolean("tpm", false);
++    }
++
++    public void setTpm(boolean enabled) {
++        item.set("tpm", enabled);
++    }
++
+     // --- linux branch ---
+ 
+     @NonNull
+diff --git a/app/src/main/java/cn/classfun/droidvm/lib/store/vm/PeripheralType.java b/app/src/main/java/cn/classfun/droidvm/lib/store/vm/PeripheralType.java
+index 356b8a3..c01de8d 100644
+--- a/app/src/main/java/cn/classfun/droidvm/lib/store/vm/PeripheralType.java
++++ b/app/src/main/java/cn/classfun/droidvm/lib/store/vm/PeripheralType.java
+@@ -55,7 +55,8 @@ public enum PeripheralType implements StringEnum {
+      * peripheral is added, and storage is by {@code name()}, so appending is the only position
+      * that leaves every stored config reading as what it says.</p>
+      */
+-    XHCI_USB(R.string.edit_vm_peripheral_type_xhci, R.drawable.ic_usb, true, ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE);
++    XHCI_USB(R.string.edit_vm_peripheral_type_xhci, R.drawable.ic_usb, true, ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE),
++    UVC_CAMERA(R.string.edit_vm_peripheral_type_uvc, R.drawable.ic_camera, true, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA);
+ 
+     private final @StringRes int titleId;
+     private final @DrawableRes int iconId;
+diff --git a/app/src/main/java/cn/classfun/droidvm/ui/vm/VMCreateMenu.java b/app/src/main/java/cn/classfun/droidvm/ui/vm/VMCreateMenu.java
+index b1058d8..2cb35df 100644
+--- a/app/src/main/java/cn/classfun/droidvm/ui/vm/VMCreateMenu.java
++++ b/app/src/main/java/cn/classfun/droidvm/ui/vm/VMCreateMenu.java
+@@ -5,20 +5,18 @@ package cn.classfun.droidvm.ui.vm;
+ 
+ import android.content.Context;
+ import android.content.Intent;
+-import android.net.Uri;
+ 
+ import androidx.annotation.NonNull;
+ 
+-import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+-
+ import cn.classfun.droidvm.R;
+ import cn.classfun.droidvm.lib.ui.MenuDialogBuilder;
+ import cn.classfun.droidvm.ui.disk.lxc.CreateLinuxVmActivity;
+ import cn.classfun.droidvm.ui.vm.edit.VMEditActivity;
++import cn.classfun.droidvm.ui.vm.windows.WindowsVmActivity;
+ import cn.classfun.droidvm.ui.vm.pkg.imports.VMPkgImportActivity;
+ 
+ /**
+- * The "create a VM" chooser - Linux from a distro image, Windows (pointer to the image builder),
++ * The "create a VM" chooser - Linux from a distro image, Windows from an installation ISO,
+  * import a package, or the full editor. One entry for the VM list's + button and the home
+  * screen's wizard card, so both offer exactly the same paths.
+  */
+@@ -36,7 +34,7 @@ public final class VMCreateMenu {
+                 if (id == R.id.menu_vm_create_linux) {
+                     context.startActivity(new Intent(context, CreateLinuxVmActivity.class));
+                 } else if (id == R.id.menu_vm_create_windows) {
+-                    showWindowsVmUnavailableDialog(context);
++                    context.startActivity(new Intent(context, WindowsVmActivity.class));
+                 } else if (id == R.id.menu_vm_create_import) {
+                     context.startActivity(new Intent(context, VMPkgImportActivity.class));
+                 } else if (id == R.id.menu_vm_create_customize) {
+@@ -48,17 +46,4 @@ public final class VMCreateMenu {
+             }
+         );
+     }
+-
+-    private static void showWindowsVmUnavailableDialog(@NonNull Context context) {
+-        new MaterialAlertDialogBuilder(context)
+-            .setTitle(R.string.windows_vm_unavailable_title)
+-            .setMessage(R.string.windows_vm_unavailable_message)
+-            .setPositiveButton(R.string.windows_vm_open_script, (dialog, which) ->
+-                context.startActivity(new Intent(
+-                    Intent.ACTION_VIEW,
+-                    Uri.parse("https://github.com/Droid-VM/win11-arm64-image-builder/blob/master/windows_build.ps1")
+-                )))
+-            .setNegativeButton(android.R.string.cancel, null)
+-            .show();
+-    }
+ }
+diff --git a/app/src/main/java/cn/classfun/droidvm/ui/vm/display/base/DisplaySource.java b/app/src/main/java/cn/classfun/droidvm/ui/vm/display/base/DisplaySource.java
+index ef4adfe..0ba9166 100644
+--- a/app/src/main/java/cn/classfun/droidvm/ui/vm/display/base/DisplaySource.java
++++ b/app/src/main/java/cn/classfun/droidvm/ui/vm/display/base/DisplaySource.java
+@@ -30,6 +30,10 @@ public interface DisplaySource {
+          */
+         void onContentSize(int width, int height);
+ 
++        default void onDisplayGeometry(int width, int height, int rotation) {
++            onContentSize(width, height);
++        }
++
+         /** Connection-level state for the status bar / connecting overlay. */
+         void onStateChanged(@NonNull State state);
+     }
+diff --git a/app/src/main/java/cn/classfun/droidvm/ui/vm/display/nativedisplay/display/DisplayProvider.java b/app/src/main/java/cn/classfun/droidvm/ui/vm/display/nativedisplay/display/DisplayProvider.java
+index 351b52b..52b662f 100644
+--- a/app/src/main/java/cn/classfun/droidvm/ui/vm/display/nativedisplay/display/DisplayProvider.java
++++ b/app/src/main/java/cn/classfun/droidvm/ui/vm/display/nativedisplay/display/DisplayProvider.java
+@@ -68,6 +68,7 @@ final class DisplayProvider {
+     private final Supplier<IBinder> binderProvider;
+     private final Consumer<Boolean> onConnected;
+     private final Consumer<DisplayConfig> onDisplayConfig;
++    private int rotation;
+ 
+     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+     private final ExecutorService executor =
+@@ -219,6 +220,7 @@ final class DisplayProvider {
+                 width = config.width;
+                 height = config.height;
+                 mainView.getHolder().setFixedSize(width, height);
++                rotation = config.rotation;
+                 onDisplayConfig.accept(config);
+             }
+         } catch (Exception e) {
+@@ -262,14 +264,15 @@ final class DisplayProvider {
+ 
+     // Main thread: apply a newly observed guest size. width/height stay main-thread-only.
+     private void applyConfigIfChanged(@NonNull DisplayConfig config) {
+-        if (config.width == width && config.height == height) return;
+-        Log.i(TAG, fmt("guest display size changed %dx%d -> %dx%d",
+-            width, height, config.width, config.height));
++        if (config.width == width && config.height == height && config.rotation == rotation) return;
++        Log.i(TAG, fmt("guest display %dx%d rotation %d -> %dx%d rotation %d",
++            width, height, rotation, config.width, config.height, config.rotation));
+         width = config.width;
+         height = config.height;
+         // Keep the app-side buffer size in step with crosvm's setBuffersGeometry; guarded by
+         // needsSend, so the layout-driven surfaceChanged this triggers won't re-send the surface.
+         mainView.getHolder().setFixedSize(width, height);
++        rotation = config.rotation;
+         onDisplayConfig.accept(config);
+     }
+ 
+diff --git a/app/src/main/java/cn/classfun/droidvm/ui/vm/display/nativedisplay/display/NativeSurfaceSource.java b/app/src/main/java/cn/classfun/droidvm/ui/vm/display/nativedisplay/display/NativeSurfaceSource.java
+index 6a839f1..dc11703 100644
+--- a/app/src/main/java/cn/classfun/droidvm/ui/vm/display/nativedisplay/display/NativeSurfaceSource.java
++++ b/app/src/main/java/cn/classfun/droidvm/ui/vm/display/nativedisplay/display/NativeSurfaceSource.java
+@@ -33,7 +33,7 @@ public final class NativeSurfaceSource implements DisplaySource {
+         provider = new DisplayProvider(surfaceView, guestWidth, guestHeight, displayBinderSupplier,
+             connected -> mainHandler.post(() -> callbacks.onStateChanged(
+                 connected ? State.CONNECTED : State.CONNECTING)),
+-            config -> mainHandler.post(() -> callbacks.onContentSize(config.width, config.height)));
++            config -> mainHandler.post(() -> callbacks.onDisplayGeometry(config.width, config.height, config.rotation)));
+     }
+ 
+     /**
+diff --git a/app/src/main/java/cn/classfun/droidvm/ui/vm/display/nativedisplay/display/VMNativeDisplayActivity.java b/app/src/main/java/cn/classfun/droidvm/ui/vm/display/nativedisplay/display/VMNativeDisplayActivity.java
+index eb4c961..babdbc6 100644
+--- a/app/src/main/java/cn/classfun/droidvm/ui/vm/display/nativedisplay/display/VMNativeDisplayActivity.java
++++ b/app/src/main/java/cn/classfun/droidvm/ui/vm/display/nativedisplay/display/VMNativeDisplayActivity.java
+@@ -11,6 +11,9 @@ import static cn.classfun.droidvm.lib.utils.StringUtils.fmt;
+ 
+ import android.annotation.SuppressLint;
+ import android.content.Context;
++import android.content.pm.ActivityInfo;
++import android.content.res.Configuration;
++import android.graphics.Matrix;
+ import android.graphics.RectF;
+ import android.graphics.drawable.GradientDrawable;
+ import android.os.Bundle;
+@@ -126,6 +129,7 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
+     private TextView tvConnectingMessage;
+     private FrameLayout displayContainer;
+     private SurfaceView surfaceView;
++    private View displayInputView;
+     private SurfaceView cursorView;
+ 
+     // Last viewport transform, mirrored so the cursor overlay can be placed without asking the
+@@ -156,6 +160,9 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
+     private String screenId = VMScreenConfig.ID_GPU0;
+     /** Whether that screen has absolute input devices at all; see {@link #EXTRA_INPUT_ENABLED}. */
+     private boolean screenInputEnabled = true;
++    private static final String STATE_CONSOLE_ORIENTATION = "console_orientation";
++    private int consoleOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
++    private int guestRotation;
+     private int guestWidth = 1280;
+     private int guestHeight = 720;
+     private long guestRefreshRate;
+@@ -305,6 +312,11 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
+         setupViews();
+         wireHardwareKeyEcho();
+         setupLayoutControllers();
++        if (savedInstanceState != null) {
++            consoleOrientation = savedInstanceState.getInt(STATE_CONSOLE_ORIENTATION,
++                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
++        }
++        applyConsoleOrientation();
+         setStatus(getString(R.string.native_display_connecting), R.color.vnc_status_connecting);
+         showOverlay(getString(R.string.native_display_waiting));
+ 
+@@ -366,9 +378,30 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
+             new DisplaySource.Callbacks() {
+                 @Override
+                 public void onContentSize(int width, int height) {
++                    onDisplayGeometry(width, height, 0);
++                }
++
++                @Override
++                public void onDisplayGeometry(int width, int height, int rotation) {
++                    if (width <= 0 || height <= 0) return;
++                    if (rotation < 0 || rotation > 3) rotation = 0;
++                    boolean rotationChanged = guestRotation != rotation;
++                    guestRotation = rotation;
++                    if ((rotation & 1) != 0) {
++                        int rawWidth = width;
++                        width = height;
++                        height = rawWidth;
++                    }
++                    boolean guestOrientationChanged =
++                        (guestWidth < guestHeight) != (width < height) && width != height;
+                     guestWidth = width;
+                     guestHeight = height;
+                     viewport.setContentSize(width, height);
++                    if (guestOrientationChanged || rotationChanged) {
++                        // A real guest orientation change supersedes a temporary manual view rotation.
++                        consoleOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
++                    }
++                    applyConsoleOrientation();
+                     // Keep the status-bar resolution label in step with a live resize.
+                     if (connected)
+                         setStatus(fmt(getString(R.string.native_display_connected),
+@@ -418,6 +451,13 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
+         cursorView.setVisibility(VISIBLE);
+         parkCursorOverlay();
+         surfaceView = findViewById(R.id.surface_view);
++        // SurfaceView's producer can keep its old buffer geometry during a modeset.
++        // Keep input in a regular view using the Android viewport, independently of
++        // the producer's fixed buffer size and window surface updates.
++        displayInputView = new View(this);
++        displayInputView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
++        displayContainer.addView(displayInputView, displayContainer.indexOfChild(surfaceView) + 1,
++            new FrameLayout.LayoutParams(0, 0, CENTER));
+         keyboardInput = findViewById(R.id.keyboard_input);
+         fabMenu = findViewById(R.id.fab_menu);
+         btnFullscreen = findViewById(R.id.btn_fullscreen);
+@@ -469,19 +509,19 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
+             int cw = r - l, ch = b - t;
+             v.post(() -> viewport.setArea(cw, ch));
+         });
+-        surfaceView.setOnTouchListener(this::onSurfaceTouch);
++        displayInputView.setOnTouchListener(this::onSurfaceTouch);
+         // MOUSE/TABLET gestures live on the container: the whole display area (letterbox included)
+         // is gesture surface; the translator pins coordinate ops to the rendered surface rect.
+-        // In TOUCH mode this listener declines and raw multi-touch stays on the surface view.
++        // In TOUCH mode this listener declines and raw multi-touch stays on the display input view.
+         displayContainer.setOnTouchListener(this::onContainerTouch);
+         // Host mouse/stylus: scroll wheel + right/middle buttons come as generic-motion events,
+         // hover comes as hover events; both feed the pointer device so right-click/scroll/hover
+         // pass through to the guest (tablet mode gives absolute hover).
+-        surfaceView.setOnGenericMotionListener(this::onSurfaceGenericMotion);
++        displayInputView.setOnGenericMotionListener(this::onSurfaceGenericMotion);
+         // Also on the container: a right-click over the letterbox area (outside the surface) must
+         // still be consumed or the framework synthesizes BACK from it.
+         displayContainer.setOnGenericMotionListener(this::onSurfaceGenericMotion);
+-        surfaceView.setOnHoverListener(this::onSurfaceHover);
++        displayInputView.setOnHoverListener(this::onSurfaceHover);
+         // Restore the persisted mode here rather than on the daemon attach: the FAB menu is
+         // reachable before the binder arrives, and a menu built on a stale TOUCH would write that
+         // back over the stored mode.
+@@ -545,17 +585,36 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
+         nativeExtraKeys.applyModifiers(false);
+     }
+ 
+-    // TOUCH mode only: raw multi-touch stays on the surface view, which is sized to the guest
+-    // aspect ratio, so offsets are zero and view coords normalize straight to the multi-touch
+-    // device's fixed ABS range. (Touch coords stay in view-local space even when the three-finger
+-    // zoom transform is applied - Android inverse-maps them.) MOUSE/TABLET decline here so the
+-    // event bubbles up to the container.
++    // Android already inverse-maps viewport zoom and pan into this view's local coordinates.
++    // The buffer's rotation is applied by crosvm and is outside the Android view transform.
+     private boolean onSurfaceTouch(View v, MotionEvent event) {
+         if (inputMode != InputMode.TOUCH) return false;
+-        if (inputForwarder == null || v.getWidth() <= 0 || v.getHeight() <= 0) return false;
++        int viewWidth = v.getWidth();
++        int viewHeight = v.getHeight();
++        if (inputForwarder == null || viewWidth <= 0 || viewHeight <= 0) return false;
+         if (isMouseButtonTouch(event)) return true;
+-        var tf = TouchScaleCalculator.compute(v.getWidth(), v.getHeight());
+-        inputForwarder.sendTouchEvent(event, tf.scaleX, tf.scaleY);
++
++        int rotation = guestRotation;
++        boolean swapAxes = (rotation & 1) != 0;
++        int scanoutWidth = swapAxes ? viewHeight : viewWidth;
++        int scanoutHeight = swapAxes ? viewWidth : viewHeight;
++        var scale = TouchScaleCalculator.compute(scanoutWidth, scanoutHeight);
++        if (rotation == 0) {
++            inputForwarder.sendTouchEvent(event, scale.scaleX, scale.scaleY);
++            return true;
++        }
++
++        var displayToScanout = new Matrix();
++        displayToScanout.setTranslate(-viewWidth / 2f, -viewHeight / 2f);
++        displayToScanout.postRotate(-90f * rotation);
++        displayToScanout.postTranslate(scanoutWidth / 2f, scanoutHeight / 2f);
++        var scanoutEvent = MotionEvent.obtainNoHistory(event);
++        try {
++            scanoutEvent.transform(displayToScanout);
++            inputForwarder.sendTouchEvent(scanoutEvent, scale.scaleX, scale.scaleY);
++        } finally {
++            scanoutEvent.recycle();
++        }
+         return true;
+     }
+ 
+@@ -679,9 +738,9 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
+     // bounds mapped through the viewport's current zoom/pan transform.
+     @NonNull
+     private RectF displayRectInContainer() {
+-        var rect = new RectF(0, 0, surfaceView.getWidth(), surfaceView.getHeight());
+-        surfaceView.getMatrix().mapRect(rect);
+-        rect.offset(surfaceView.getLeft(), surfaceView.getTop());
++        var rect = new RectF(0, 0, displayInputView.getWidth(), displayInputView.getHeight());
++        displayInputView.getMatrix().mapRect(rect);
++        rect.offset(displayInputView.getLeft(), displayInputView.getTop());
+         return rect;
+     }
+ 
+@@ -818,11 +877,16 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
+                 @Override
+                 public void onViewportChanged(int baseW, int baseH, float viewScale,
+                                               float offsetX, float offsetY) {
+-                    surfaceView.setLayoutParams(new FrameLayout.LayoutParams(baseW, baseH, CENTER));
+-                    surfaceView.setScaleX(viewScale);
+-                    surfaceView.setScaleY(viewScale);
+-                    surfaceView.setTranslationX(offsetX);
+-                    surfaceView.setTranslationY(offsetY);
++                    for (View view : new View[]{surfaceView, displayInputView}) {
++                        var params = (FrameLayout.LayoutParams) view.getLayoutParams();
++                        if (params.width != baseW || params.height != baseH) {
++                            view.setLayoutParams(new FrameLayout.LayoutParams(baseW, baseH, CENTER));
++                        }
++                        view.setScaleX(viewScale);
++                        view.setScaleY(viewScale);
++                        view.setTranslationX(offsetX);
++                        view.setTranslationY(offsetY);
++                    }
+                     vpBaseW = baseW;
+                     vpBaseH = baseH;
+                     vpViewScale = viewScale;
+@@ -1020,10 +1084,28 @@ public final class VMNativeDisplayActivity extends AppCompatActivity
+ 
+     private void toggleOrientation() {
+         boolean landscape = getResources().getConfiguration().orientation
+-            == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+-        setRequestedOrientation(landscape
+-            ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+-            : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
++            == Configuration.ORIENTATION_LANDSCAPE;
++        consoleOrientation = landscape ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
++            : ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE;
++        applyConsoleOrientation();
++    }
++
++    private void applyConsoleOrientation() {
++        int orientation = consoleOrientation;
++        if (orientation == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
++            if (guestWidth <= 0 || guestHeight <= 0 || guestWidth == guestHeight) return;
++            orientation = guestHeight > guestWidth ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
++                : ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE;
++        }
++        if (getRequestedOrientation() != orientation) {
++            setRequestedOrientation(orientation);
++        }
++    }
++
++    @Override
++    protected void onSaveInstanceState(@NonNull Bundle outState) {
++        outState.putInt(STATE_CONSOLE_ORIENTATION, consoleOrientation);
++        super.onSaveInstanceState(outState);
+     }
+ 
+     /**
+diff --git a/app/src/main/java/cn/classfun/droidvm/ui/vm/edit/base/VMEditTab.java b/app/src/main/java/cn/classfun/droidvm/ui/vm/edit/base/VMEditTab.java
+index 219b71a..953cfb6 100644
+--- a/app/src/main/java/cn/classfun/droidvm/ui/vm/edit/base/VMEditTab.java
++++ b/app/src/main/java/cn/classfun/droidvm/ui/vm/edit/base/VMEditTab.java
+@@ -23,6 +23,8 @@ import cn.classfun.droidvm.ui.vm.edit.network.VMEditNetworkTab;
+ import cn.classfun.droidvm.ui.vm.edit.peripheral.VMEditPeripheralTab;
+ import cn.classfun.droidvm.ui.vm.edit.storage.VMEditStorageTab;
+ 
++import cn.classfun.droidvm.ui.vm.edit.advanced.VMEditAdvancedTab;
++
+ public enum VMEditTab implements StringEnum {
+     TAB_BASIC(
+         R.string.create_vm_tab_basic,
+@@ -53,6 +55,11 @@ public enum VMEditTab implements StringEnum {
+         R.string.create_vm_tab_peripheral,
+         R.id.tab_content_peripheral,
+         VMEditPeripheralTab.class
++    ),
++    TAB_ADVANCED(
++        R.string.edit_vm_advanced_tab,
++        R.id.tab_content_advanced,
++        VMEditAdvancedTab.class
+     );
+ 
+     public static final VMEditTab DEFAULT = TAB_BASIC;
+diff --git a/app/src/main/java/cn/classfun/droidvm/ui/vm/edit/graphics/VMEditGraphicsTab.java b/app/src/main/java/cn/classfun/droidvm/ui/vm/edit/graphics/VMEditGraphicsTab.java
+index af14d3e..7bd882b 100644
+--- a/app/src/main/java/cn/classfun/droidvm/ui/vm/edit/graphics/VMEditGraphicsTab.java
++++ b/app/src/main/java/cn/classfun/droidvm/ui/vm/edit/graphics/VMEditGraphicsTab.java
+@@ -68,6 +68,7 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
+     private SwitchRowWidget swGpuRtPrio;
+     private SwitchRowWidget swGpuDynamicVram;
+     private TextInputEditText etGpuHostPoolMb;
++    private TextInputEditText etGpuVramMb;
+     private TextInputEditText etGpuVramQuotaMb;
+     private TextInputEditText etGpuVramFolioThresholdKb;
+     private TextInputEditText etGpuGuestPoolMb;
+@@ -122,6 +123,7 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
+         etGpuDrm2KgslPoolMb = view.findViewById(R.id.et_gpu_drm2kgsl_pool_mb);
+         etGpuHostPoolMb = view.findViewById(R.id.et_gpu_host_pool_mb);
+         etGpuVenusPoolMb = view.findViewById(R.id.et_gpu_venus_pool_mb);
++        etGpuVramMb = view.findViewById(R.id.et_gpu_vram_mb);
+         etGpuVramQuotaMb = view.findViewById(R.id.et_gpu_vram_quota_mb);
+         etGpuVramFolioThresholdKb =
+             view.findViewById(R.id.et_gpu_vram_folio_threshold_kb);
+@@ -382,6 +384,7 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
+         etGpuVenusPoolMb.setText(String.valueOf(item.optLong("gpu_venus_pool_mb", 256)));
+         // A quota, not an allocation: crosvm meters host-visible memory against this rather
+         // than reserving any. Only read when guest-alloc is off.
++        etGpuVramMb.setText(String.valueOf(item.optLong("gpu_vram_mb", 2048)));
+         etGpuVramQuotaMb.setText(String.valueOf(item.optLong("gpu_vram_quota_mb", 2048)));
+         etGpuVramFolioThresholdKb.setText(String.valueOf(
+             item.optLong("gpu_vram_folio_threshold_kb", 1024)));
+@@ -470,6 +473,8 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
+     public boolean validateInput(@NonNull VMStore store) {
+         if (!validateScreenGeometry()) return false;
+         if (!checkInputField(etGpuHostPoolMb, false, 0, 65536)) return false;
++        if (screenGpu0.isScreenEnabled() && !checkInputField(etGpuVramMb, false, 1, 1048576))
++            return false;
+         if (!checkInputField(etGpuVramQuotaMb, false, 0, 65536)) return false;
+         if (!checkInputField(etGpuVramFolioThresholdKb, false, 0, 1048576)) return false;
+         if (!checkInputField(etGpuGuestPoolMb, false, 0, 65536)) return false;
+@@ -666,6 +671,7 @@ public final class VMEditGraphicsTab extends VMEditBaseTab {
+             item.set("gpu_drm2kgsl_pool_mb", parseInt(getEditText(etGpuDrm2KgslPoolMb)));
+             item.set("gpu_host_pool_mb", parseInt(getEditText(etGpuHostPoolMb)));
+             item.set("gpu_venus_pool_mb", parseInt(getEditText(etGpuVenusPoolMb)));
++            item.set("gpu_vram_mb", parseInt(getEditText(etGpuVramMb)));
+             item.set("gpu_vram_quota_mb", parseInt(getEditText(etGpuVramQuotaMb)));
+             item.set("gpu_vram_folio_threshold_kb",
+                 parseInt(getEditText(etGpuVramFolioThresholdKb)));
+diff --git a/app/src/main/java/cn/classfun/droidvm/ui/vm/edit/peripheral/VMEditPeripheralTab.java b/app/src/main/java/cn/classfun/droidvm/ui/vm/edit/peripheral/VMEditPeripheralTab.java
+index 67f20b3..7b23d56 100644
+--- a/app/src/main/java/cn/classfun/droidvm/ui/vm/edit/peripheral/VMEditPeripheralTab.java
++++ b/app/src/main/java/cn/classfun/droidvm/ui/vm/edit/peripheral/VMEditPeripheralTab.java
+@@ -208,6 +208,8 @@ public final class VMEditPeripheralTab extends VMEditBaseTab
+     public void saveConfig(@NonNull VMConfig config) {
+         config.item.set(VMXhciConfig.KEY_PERIPHERALS,
+             requireNonNull(listPeripherals.getItems()));
++        if (adapter.hasEditedUvcList())
++            config.item.set("uvc_configured", true);
+         config.item.set(VMSerialConfig.KEY, requireNonNull(listSerialPorts.getItems()));
+         // Never below what the config already handed out: an id is only safe to mint once.
+         config.item.set(VMXhciConfig.KEY_NEXT,
+diff --git a/app/src/main/java/cn/classfun/droidvm/ui/vm/edit/peripheral/VMPeripheralEditAdapter.java b/app/src/main/java/cn/classfun/droidvm/ui/vm/edit/peripheral/VMPeripheralEditAdapter.java
+index 95a97b3..e48ea59 100644
+--- a/app/src/main/java/cn/classfun/droidvm/ui/vm/edit/peripheral/VMPeripheralEditAdapter.java
++++ b/app/src/main/java/cn/classfun/droidvm/ui/vm/edit/peripheral/VMPeripheralEditAdapter.java
+@@ -107,6 +107,11 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
+     // the PREVIOUS bind's listener -- which would write this row's port count into whatever the
+     // last one was. Same idiom as VMSerialEditAdapter.
+     private boolean updatingViews = false;
++    private boolean uvcListEdited;
++
++    boolean hasEditedUvcList() {
++        return uvcListEdited;
++    }
+ 
+     public VMPeripheralEditAdapter(@NonNull Context context) {
+         super(context);
+@@ -141,6 +146,8 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
+         // the moment it is added to PeripheralType.
+         var menu = new PopupMenu(context, null).getMenu();
+         for (var type : PeripheralType.values()) {
++            if (type == PeripheralType.UVC_CAMERA && xhciHost != null
++                && xhciHost.backend() == VMBackend.QEMU) continue;
+             var item = menu.add(Menu.NONE, type.ordinal(), type.ordinal(),
+                 type.getDisplayString(context));
+             item.setIcon(type.getIconId());
+@@ -174,12 +181,16 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
+             }
+             var config = new VMPeripheralConfig(DataItem.newObject());
+             config.setType(type);
++            if (type == PeripheralType.UVC_CAMERA) {
++                config.item.set("camera_id", "0");
++                uvcListEdited = true;
++            }
+             appendItem(config.item);
+         };
+         // A camera is gated on consent rather than merely asking for it: without the grant the
+         // device could be listed but never opened, so adding one anyway would write a config that
+         // is guaranteed to disappoint.
+-        if (type == PeripheralType.VIRTIO_CAMERA) {
++        if (type == PeripheralType.VIRTIO_CAMERA || type == PeripheralType.UVC_CAMERA) {
+             if (cameraPermissionGate != null) cameraPermissionGate.accept(add);
+             else add.run();
+             return;
+@@ -205,7 +216,7 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
+         holder.groupVirtioSound.setVisibility(type == PeripheralType.VIRTIO_SOUND ? VISIBLE : GONE);
+         holder.groupIntelHda.setVisibility(type == PeripheralType.INTEL_HDA ? VISIBLE : GONE);
+         holder.groupVirtioCamera.setVisibility(
+-            type == PeripheralType.VIRTIO_CAMERA ? VISIBLE : GONE);
++            type == PeripheralType.VIRTIO_CAMERA || type == PeripheralType.UVC_CAMERA ? VISIBLE : GONE);
+         holder.groupXhci.setVisibility(type == PeripheralType.XHCI_USB ? VISIBLE : GONE);
+ 
+         switch (type) {
+@@ -216,6 +227,7 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
+                 bindIntelHda(holder, peripheral);
+                 break;
+             case VIRTIO_CAMERA:
++            case UVC_CAMERA:
+                 bindVirtioCamera(holder, peripheral);
+                 break;
+             case XHCI_USB:
+@@ -231,6 +243,7 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
+             var gone = new VMPeripheralConfig(items.get(pos));
+             if (gone.getType() == PeripheralType.XHCI_USB && xhciHost != null)
+                 xhciHost.bindings().removeController(gone.getControllerId());
++            if (gone.getType() == PeripheralType.UVC_CAMERA) uvcListEdited = true;
+             removeItem(pos);
+         });
+     }
+@@ -399,7 +412,8 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
+     private void bindVirtioCamera(
+         @NonNull VMPeripheralEditViewHolder holder, @NonNull VMPeripheralConfig peripheral
+     ) {
+-        var key = peripheral.getHostDevice();
++        boolean uvc = peripheral.getType() == PeripheralType.UVC_CAMERA;
++        var key = uvc ? peripheral.item.optString("camera_id", "0") : peripheral.getHostDevice();
+         holder.btnCameraDevice.setText(
+             HostCameraDevices.labelOf(context, key, peripheral.getHostLabel()));
+         // Same warning as an audio endpoint that is unplugged: a config carried over from another
+@@ -411,8 +425,10 @@ public final class VMPeripheralEditAdapter extends CardItemAdapter<VMPeripheralE
+             int pos = holder.getBindingAdapterPosition();
+             if (pos == RecyclerView.NO_POSITION) return;
+             var cfg = new VMPeripheralConfig(items.get(pos));
+-            showCameraPicker(cfg.getHostDevice(), cfg.getHostLabel(), (chosen, label) -> {
+-                cfg.setHostDevice(chosen, label);
++            var selected = uvc ? cfg.item.optString("camera_id", "0") : cfg.getHostDevice();
++            showCameraPicker(selected, cfg.getHostLabel(), (chosen, label) -> {
++                if (uvc) cfg.item.set("camera_id", chosen.isEmpty() ? "0" : chosen);
++                else cfg.setHostDevice(chosen, label);
+                 notifyItemChangedSafe(pos);
+             });
+         });
+diff --git a/app/src/main/java/cn/classfun/droidvm/ui/vm/info/VMInfoActivity.java b/app/src/main/java/cn/classfun/droidvm/ui/vm/info/VMInfoActivity.java
+index 65622af..287f792 100644
+--- a/app/src/main/java/cn/classfun/droidvm/ui/vm/info/VMInfoActivity.java
++++ b/app/src/main/java/cn/classfun/droidvm/ui/vm/info/VMInfoActivity.java
+@@ -223,11 +223,24 @@ public final class VMInfoActivity extends AppCompatActivity implements Foregroun
+         });
+     }
+ 
++    public static final String EXTRA_START_ONCE = "start_once";
++
+     private void reloadConfig() {
+         runOnPool(() -> {
+             store.load(this);
+             config = store.findById(vmId);
+-            runOnUiThread(config == null ? this::finish : this::populateInfo);
++            runOnUiThread(() -> {
++                if (isFinishing() || isDestroyed()) return;
++                if (config == null) {
++                    finish();
++                    return;
++                }
++                populateInfo();
++                if (getIntent().getBooleanExtra(EXTRA_START_ONCE, false)) {
++                    getIntent().removeExtra(EXTRA_START_ONCE);
++                    doStart();
++                }
++            });
+         });
+     }
+ 
+diff --git a/app/src/main/res/layout/activity_vm_edit.xml b/app/src/main/res/layout/activity_vm_edit.xml
+index e44997a..b24fddd 100644
+--- a/app/src/main/res/layout/activity_vm_edit.xml
++++ b/app/src/main/res/layout/activity_vm_edit.xml
+@@ -94,6 +94,13 @@
+                 android:layout_height="wrap_content"
+                 android:visibility="gone" />
+ 
++            <include
++                android:id="@+id/tab_content_advanced"
++                layout="@layout/partial_vm_edit_advanced"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:visibility="gone" />
++
+         </FrameLayout>
+ 
+     </androidx.core.widget.NestedScrollView>
+diff --git a/app/src/main/res/layout/partial_vm_edit_graphics.xml b/app/src/main/res/layout/partial_vm_edit_graphics.xml
+index 2c62c80..a266514 100644
+--- a/app/src/main/res/layout/partial_vm_edit_graphics.xml
++++ b/app/src/main/res/layout/partial_vm_edit_graphics.xml
+@@ -94,6 +94,23 @@
+                         android:layout_marginBottom="8dp"
+                         android:orientation="vertical">
+ 
++                        <com.google.android.material.textfield.TextInputLayout
++                            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
++                            android:layout_width="match_parent"
++                            android:layout_height="wrap_content"
++                            android:layout_marginBottom="8dp"
++                            android:hint="@string/edit_vm_gpu_vram_size">
++
++                            <com.google.android.material.textfield.TextInputEditText
++                                android:id="@+id/et_gpu_vram_mb"
++                                android:layout_width="match_parent"
++                                android:layout_height="wrap_content"
++                                android:inputType="number"
++                                android:text="2048"
++                                tools:ignore="HardcodedText,VisualLintTextFieldSize" />
++
++                        </com.google.android.material.textfield.TextInputLayout>
++
+                         <com.google.android.material.textfield.TextInputLayout
+                             android:id="@+id/til_gpu_drm2kgsl_pool_mb"
+                             style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+diff --git a/app/src/main/res/values-zh-rCN/strings.xml b/app/src/main/res/values-zh-rCN/strings.xml
+index c2fdb20..a6ccf82 100644
+--- a/app/src/main/res/values-zh-rCN/strings.xml
++++ b/app/src/main/res/values-zh-rCN/strings.xml
+@@ -411,6 +411,10 @@
+     <string name="edit_vm_uefi_vars_too_large">对于 crosvm,pflash 镜像大小不能超过 %1$d MiB</string>
+     <string name="edit_vm_uefi_vars_enabled">启用 UEFI 变量(pflash)</string>
+     <string name="edit_vm_uefi_vars_enabled_subtitle">挂载 UEFI 变量存储。启用后,存储分区中不可再选择 PFLASH 总线。</string>
++    <string name="edit_vm_secureboot">安全启动</string>
++    <string name="edit_vm_secureboot_subtitle">用固件内置的签名密钥校验启动链</string>
++    <string name="edit_vm_tpm">TPM 2.0</string>
++    <string name="edit_vm_tpm_subtitle">给虚拟机提供虚拟可信平台模块</string>
+     <string name="edit_vm_kernel_source">内核来源</string>
+     <string name="edit_vm_kernel_source_image">磁盘镜像</string>
+     <string name="edit_vm_kernel_source_manual">手动指定</string>
+@@ -1728,4 +1732,24 @@
+     <string name="hugepage_operation_reconcile">重新核对占用统计</string>
+     <string name="hugepage_operation_migrate">迁移旧版设置</string>
+     <string name="hugepage_operation_failed">操作失败：%1$s</string>
++    <string name="edit_vm_advanced_tab">高级</string>
++    <string name="edit_vm_host_battery">读取手机电池</string>
++    <string name="edit_vm_gpu_va_slice">DRM2KGSL VA 分片大小</string>
++    <string name="edit_vm_gpu_vram_size">GPU 显存大小（MiB）</string>
++    <string name="edit_vm_peripheral_type_uvc">UVC 摄像头</string>
++    <string name="windows_choose_iso">选择 Windows 11 ARM64 ISO</string>
++    <string name="windows_choose_drivers">选择驱动 ISO（可选）</string>
++    <string name="windows_create_install_vm">构建 Windows 镜像</string>
++    <string name="windows_setup_help">使用带 DroidVM 启动脚本和 Gunyah 存储驱动的 ARM64 WinPE。选择 Windows 11 ARM64 ISO 和映像索引。WinPE 会将映像写入新的 64 GiB 磁盘，成功后关机。启动 Windows 前请移除构建光盘。</string>
++    <string name="windows_iso_required">请选择非空的 ISO 文件。</string>
++    <string name="windows_creating">正在准备安装镜像和系统盘…</string>
++    <string name="windows_create_failed">无法创建 Windows 虚拟机：%1$s</string>
++    <string name="windows_requires_gunyah">此 Windows 安装流程需要手机支持 Gunyah。</string>
++    <string name="windows_storage_unavailable">应用存储不可用。</string>
++    <string name="windows_vars_missing">安装包缺少内置 UEFI 变量模板。</string>
++    <string name="windows_choose_pe">选择 ARM64 WinPE ISO</string>
++    <string name="windows_index_hint">Windows 映像索引</string>
++    <string name="windows_invalid_index">请输入大于零的映像索引。</string>
++    <string name="windows_setup_builtin_help">将使用内置 ARM64 WinPE 构建。选择 Windows 11 ARM64 ISO 和映像索引即可。</string>
++    <string name="windows_driver_label_required">请选择具有独立 ISO9660 卷标的驱动 ISO。</string>
+ </resources>
+diff --git a/app/src/main/res/values-zh-rTW/strings.xml b/app/src/main/res/values-zh-rTW/strings.xml
+index f4d5885..5fea61d 100644
+--- a/app/src/main/res/values-zh-rTW/strings.xml
++++ b/app/src/main/res/values-zh-rTW/strings.xml
+@@ -411,6 +411,10 @@
+     <string name="edit_vm_uefi_vars_too_large">對於 crosvm,pflash 鏡像大小不能超過 %1$d MiB</string>
+     <string name="edit_vm_uefi_vars_enabled">啟用 UEFI 變數(pflash)</string>
+     <string name="edit_vm_uefi_vars_enabled_subtitle">掛載 UEFI 變數儲存。啟用後,儲存區中不可再選擇 PFLASH 匯流排。</string>
++    <string name="edit_vm_secureboot">安全啟動</string>
++    <string name="edit_vm_secureboot_subtitle">用韌體內建的簽章金鑰驗證啟動鏈</string>
++    <string name="edit_vm_tpm">TPM 2.0</string>
++    <string name="edit_vm_tpm_subtitle">給虛擬機提供虛擬可信平台模組</string>
+     <string name="edit_vm_kernel_source">核心來源</string>
+     <string name="edit_vm_kernel_source_image">磁碟映像</string>
+     <string name="edit_vm_kernel_source_manual">手動指定</string>
+@@ -1723,4 +1727,9 @@
+     <string name="hugepage_operation_reconcile">重新核對佔用統計</string>
+     <string name="hugepage_operation_migrate">遷移舊版設定</string>
+     <string name="hugepage_operation_failed">操作失敗：%1$s</string>
++    <string name="edit_vm_advanced_tab">進階</string>
++    <string name="edit_vm_host_battery">讀取手機電池</string>
++    <string name="edit_vm_gpu_va_slice">DRM2KGSL VA 分片大小</string>
++    <string name="edit_vm_gpu_vram_size">GPU 顯示記憶體大小（MiB）</string>
++    <string name="edit_vm_peripheral_type_uvc">UVC 攝影機</string>
+ </resources>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 6efe638..d37a8a8 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -415,6 +415,10 @@
+     <string name="edit_vm_uefi_vars_too_large">For crosvm, pflash image size must not exceed %1$d MiB</string>
+     <string name="edit_vm_uefi_vars_enabled">Enable UEFI vars (pflash)</string>
+     <string name="edit_vm_uefi_vars_enabled_subtitle">Attach the UEFI variable store. While enabled, the PFLASH bus is unavailable in the storage section.</string>
++    <string name="edit_vm_secureboot">Secure boot</string>
++    <string name="edit_vm_secureboot_subtitle">Verify the boot chain with the signed firmware keys</string>
++    <string name="edit_vm_tpm">TPM 2.0</string>
++    <string name="edit_vm_tpm_subtitle">Virtual trusted platform module for the guest</string>
+     <string name="edit_vm_kernel_source">Kernel source</string>
+     <string name="edit_vm_kernel_source_image">Disk image</string>
+     <string name="edit_vm_kernel_source_manual">Manual</string>
+@@ -1786,4 +1790,24 @@
+     <string name="hugepage_operation_reconcile">Reconcile usage counters</string>
+     <string name="hugepage_operation_migrate">Migrate legacy settings</string>
+     <string name="hugepage_operation_failed">Operation failed: %1$s</string>
++    <string name="edit_vm_advanced_tab">Advanced</string>
++    <string name="edit_vm_host_battery">Host battery</string>
++    <string name="edit_vm_gpu_va_slice">DRM2KGSL VA slice size</string>
++    <string name="edit_vm_gpu_vram_size">GPU video memory size (MiB)</string>
++    <string name="edit_vm_peripheral_type_uvc">UVC camera</string>
++    <string name="windows_choose_iso">Select Windows 11 ARM64 ISO</string>
++    <string name="windows_choose_drivers">Select driver ISO (optional)</string>
++    <string name="windows_create_install_vm">Build Windows image</string>
++    <string name="windows_setup_help">Use ARM64 WinPE with the DroidVM startup script and Gunyah storage drivers. Choose the Windows 11 ARM64 ISO and its image index. WinPE applies the image to a new 64 GiB disk and shuts down on success. Eject the build media before booting Windows.</string>
++    <string name="windows_iso_required">Select a nonempty ISO file.</string>
++    <string name="windows_creating">Preparing installation media and the system disk…</string>
++    <string name="windows_create_failed">Could not create the Windows VM: %1$s</string>
++    <string name="windows_requires_gunyah">Windows setup requires a phone with Gunyah support.</string>
++    <string name="windows_storage_unavailable">App storage is unavailable.</string>
++    <string name="windows_vars_missing">The built-in UEFI variables template is missing.</string>
++    <string name="windows_choose_pe">Select ARM64 WinPE ISO</string>
++    <string name="windows_index_hint">Windows image index</string>
++    <string name="windows_invalid_index">Enter a positive image index.</string>
++    <string name="windows_setup_builtin_help">Built-in ARM64 WinPE will build the image. Select the Windows 11 ARM64 ISO and its image index.</string>
++    <string name="windows_driver_label_required">Use a driver ISO with a unique ISO9660 volume name.</string>
+ </resources>
+diff --git a/app/src/main/res/xml/qcom.xml b/app/src/main/res/xml/qcom.xml
+index e0cbb3e..28d71b0 100644
+--- a/app/src/main/res/xml/qcom.xml
++++ b/app/src/main/res/xml/qcom.xml
+@@ -4,6 +4,8 @@
+     <chip id="8274AA"       >Qualcomm Snapdragon 800</chip>
+     <chip id="8274AC"       >Qualcomm Snapdragon 801</chip>
+     <chip id="8674"         >Qualcomm Snapdragon 801</chip>
++    <chip id="8850P"       >Qualcomm Snapdragon 8 Elite Gen 5</chip>
++    <chip id="8909"        >Qualcomm Snapdragon 210</chip>
+     <chip id="8916V2"       >Qualcomm Snapdragon 412</chip>
+     <chip id="8939V2"       >Qualcomm Snapdragon 616</chip>
+     <chip id="8953PRO"      >Qualcomm Snapdragon 626</chip>
+@@ -29,8 +31,17 @@
+     <chip id="LAHAINA"      >Qualcomm Snapdragon 778G</chip>
+     <chip id="LITO"         >Qualcomm Snapdragon 765G</chip>
+     <chip id="M7"           >Qualcomm Snapdragon 600</chip>
++    <chip id="MSM8110"     >Qualcomm Snapdragon 200</chip>
++    <chip id="MSM8112"     >Qualcomm Snapdragon 200</chip>
++    <chip id="MSM8210"     >Qualcomm Snapdragon 200</chip>
++    <chip id="MSM8212"     >Qualcomm Snapdragon 200</chip>
+     <chip id="MSM8216"      >Qualcomm Snapdragon 400</chip>
++    <chip id="MSM8225Q"    >Qualcomm Snapdragon 200</chip>
+     <chip id="MSM8230AB"    >Qualcomm Snapdragon 400</chip>
++    <chip id="MSM8610"     >Qualcomm Snapdragon 200</chip>
++    <chip id="MSM8612"     >Qualcomm Snapdragon 200</chip>
++    <chip id="MSM8625Q"    >Qualcomm Snapdragon 200</chip>
++    <chip id="MSM8909"     >Qualcomm Snapdragon 210</chip>
+     <chip id="MSM8916"      >Qualcomm Snapdragon 410</chip>
+     <chip id="MSM8916V2"    >Qualcomm Snapdragon 412</chip>
+     <chip id="MSM8917"      >Qualcomm Snapdragon 425</chip>
+@@ -229,6 +240,8 @@
+     <chip id="SM8845AC"     >Qualcomm Snapdragon 8 Gen 5</chip>
+     <chip id="SM8845P"      >Qualcomm Snapdragon 8 Gen 5 Pro</chip>
+     <chip id="SM8850"       >Qualcomm Snapdragon 8 Elite Gen 5</chip>
++    <chip id="SM88501AB"   >Qualcomm Snapdragon 8 Elite Gen 5 V Series</chip>
++    <chip id="SM88505AC"   >Qualcomm Snapdragon 8 Elite Gen 5</chip>
+     <chip id="SM8850AB"     >Qualcomm Snapdragon 8 Elite Gen 5</chip>
+     <chip id="SM8850AC"     >Qualcomm Snapdragon 8 Elite Gen 5</chip>
+     <chip id="SM8850P"      >Qualcomm Snapdragon 8 Elite Gen 5</chip>
+diff --git a/settings.gradle.kts b/settings.gradle.kts
+index f4623a9..5504adc 100644
+--- a/settings.gradle.kts
++++ b/settings.gradle.kts
+@@ -12,7 +12,6 @@ pluginManagement {
+     }
+ }
+ plugins {
+-    id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
+ }
+ dependencyResolutionManagement {
+     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+diff --git a/app/src/main/assets/windows-builder/deploy.cmd b/app/src/main/assets/windows-builder/deploy.cmd
+new file mode 100644
+index 0000000..3aea918
+--- /dev/null
++++ b/app/src/main/assets/windows-builder/deploy.cmd
+@@ -0,0 +1,46 @@
++@echo off
++setlocal enableextensions
++if exist W:\nul goto :failed
++if exist S:\nul goto :failed
++set "IMAGE="
++for %%D in (C D E F G H I J K L M N O P Q R T U V Y Z) do (
++    if not defined IMAGE if exist %%D:\sources\install.wim set "IMAGE=%%D:\sources\install.wim"
++    if not defined IMAGE if exist %%D:\sources\install.esd set "IMAGE=%%D:\sources\install.esd"
++)
++if not defined IMAGE goto :failed
++dism /Get-ImageInfo /ImageFile:"%IMAGE%" /Index:@IMAGE_INDEX@
++if errorlevel 1 goto :failed
++set "DRIVERS="
++if "@DRIVER_VOLUME@"=="" goto :partition
++for %%D in (C D E F G H I J K L M N O P Q R T U V Y Z) do (
++    vol %%D: 2>nul | findstr /i /l /e /c:" @DRIVER_VOLUME@" >nul
++    if not errorlevel 1 (
++        if defined DRIVERS goto :failed
++        set "DRIVERS=%%D:\."
++    )
++)
++if not defined DRIVERS goto :failed
++if exist "%DRIVERS%\drivers\nul" set "DRIVERS=%DRIVERS%\drivers"
++dir /b /s "%DRIVERS%\*.inf" >nul 2>&1
++if errorlevel 1 goto :failed
++:partition
++rem The wizard attaches exactly one writable disk, a newly created blank disk.
++rem No CLEAN command: conversion must succeed on an empty target.
++diskpart /s "%~dp0GPT.TXT"
++if errorlevel 1 goto :failed
++if not exist W:\nul goto :failed
++if not exist S:\nul goto :failed
++dism /Apply-Image /ImageFile:"%IMAGE%" /Index:@IMAGE_INDEX@ /ApplyDir:W:\ /CheckIntegrity
++if errorlevel 1 goto :failed
++if defined DRIVERS (
++    dism /Image:W:\ /Add-Driver /Driver:"%DRIVERS%" /Recurse
++    if errorlevel 1 goto :failed
++)
++W:\Windows\System32\bcdboot.exe W:\Windows /s S: /f UEFI
++if errorlevel 1 goto :failed
++echo DroidVM deployment complete.
++wpeutil shutdown
++exit /b 0
++:failed
++echo DroidVM deployment failed. Review the WinPE console.
++exit /b 1
+diff --git a/app/src/main/assets/windows-builder/gpt.txt b/app/src/main/assets/windows-builder/gpt.txt
+new file mode 100644
+index 0000000..f0b939f
+--- /dev/null
++++ b/app/src/main/assets/windows-builder/gpt.txt
+@@ -0,0 +1,10 @@
++select disk 0
++convert gpt
++create partition efi size=260
++format quick fs=fat32 label="SYSTEM"
++assign letter=S
++create partition msr size=16
++create partition primary
++format quick fs=ntfs label="Windows"
++assign letter=W
++exit
+diff --git a/app/src/main/assets/windows-builder/startnet.cmd b/app/src/main/assets/windows-builder/startnet.cmd
+new file mode 100644
+index 0000000..5c2d03f
+--- /dev/null
++++ b/app/src/main/assets/windows-builder/startnet.cmd
+@@ -0,0 +1,9 @@
++@echo off
++wpeinit
++for %%D in (C D E F G H I J K L M N O P Q R T U V Y Z) do (
++    if exist %%D:\DEPLOY.CMD if exist %%D:\GPT.TXT (
++        call %%D:\DEPLOY.CMD
++        exit /b
++    )
++)
++echo DroidVM deployment media not found.
+diff --git a/app/src/main/java/cn/classfun/droidvm/lib/daemon/HostBattery.java b/app/src/main/java/cn/classfun/droidvm/lib/daemon/HostBattery.java
+new file mode 100644
+index 0000000..205b9f3
+--- /dev/null
++++ b/app/src/main/java/cn/classfun/droidvm/lib/daemon/HostBattery.java
+@@ -0,0 +1,84 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++package cn.classfun.droidvm.lib.daemon;
++
++import android.content.BroadcastReceiver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.os.BatteryManager;
++import android.os.Handler;
++import android.os.Looper;
++import android.util.AtomicFile;
++import android.util.Log;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++
++public final class HostBattery extends BroadcastReceiver {
++    private static final String TAG = "HostBattery";
++    private static final long REFRESH_MS = 60_000L;
++    private static final IntentFilter FILTER = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
++
++    private final AtomicFile file;
++    private final BatteryManager manager;
++
++    private HostBattery(Context app) {
++        file = new AtomicFile(new File(app.getFilesDir(), "host-battery"));
++        manager = app.getSystemService(BatteryManager.class);
++    }
++
++    public static void start(Context app) {
++        var receiver = new HostBattery(app);
++        receiver.publish(app.registerReceiver(receiver, FILTER, Context.RECEIVER_NOT_EXPORTED));
++        var handler = new Handler(Looper.getMainLooper());
++        handler.postDelayed(new Runnable() {
++            @Override public void run() {
++                receiver.publish(app.registerReceiver(null, FILTER, Context.RECEIVER_NOT_EXPORTED));
++                handler.postDelayed(this, REFRESH_MS);
++            }
++        }, REFRESH_MS);
++    }
++
++    @Override public void onReceive(Context context, Intent intent) {
++        if (Intent.ACTION_BATTERY_CHANGED.equals(intent.getAction())) publish(intent);
++    }
++
++    private void publish(Intent intent) {
++        if (intent == null) return;
++        int level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
++        int scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
++        boolean present = intent.getBooleanExtra(BatteryManager.EXTRA_PRESENT,
++            level >= 0 && scale > 0 && level <= scale);
++        if (present && (scale <= 0 || level < 0 || level > scale)) return;
++        int status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN);
++        int plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
++        int voltage = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0);
++        int counter = batteryProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER);
++        int current = batteryProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
++        long currentMagnitude = current == Integer.MIN_VALUE ? 0 : Math.abs((long) current);
++        String snapshot = "timestamp: " + System.currentTimeMillis() + "\n"
++            + "present: " + present + "\n"
++            + "level: " + level + "\nscale: " + scale + "\nstatus: " + status + "\n"
++            + "external powered: " + (plugged != 0) + "\nvoltage: " + voltage + "\n"
++            + "Charge counter: " + Math.max(counter, 0) + "\ncurrent: " + currentMagnitude + "\n";
++        FileOutputStream out = null;
++        try {
++            out = file.startWrite();
++            out.write(snapshot.getBytes(StandardCharsets.US_ASCII));
++            file.finishWrite(out);
++        } catch (IOException e) {
++            file.failWrite(out);
++            Log.w(TAG, "Failed to publish battery state", e);
++        }
++    }
++
++    private int batteryProperty(int property) {
++        try {
++            return manager == null ? 0 : manager.getIntProperty(property);
++        } catch (RuntimeException e) {
++            return 0;
++        }
++    }
++}
+diff --git a/app/src/main/java/cn/classfun/droidvm/ui/vm/edit/advanced/VMEditAdvancedTab.java b/app/src/main/java/cn/classfun/droidvm/ui/vm/edit/advanced/VMEditAdvancedTab.java
+new file mode 100644
+index 0000000..4b36322
+--- /dev/null
++++ b/app/src/main/java/cn/classfun/droidvm/ui/vm/edit/advanced/VMEditAdvancedTab.java
+@@ -0,0 +1,74 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++package cn.classfun.droidvm.ui.vm.edit.advanced;
++
++import android.view.View;
++import androidx.annotation.NonNull;
++import cn.classfun.droidvm.R;
++import cn.classfun.droidvm.lib.store.base.DataItem;
++import cn.classfun.droidvm.lib.store.vm.BootConfig;
++import cn.classfun.droidvm.lib.store.vm.VMConfig;
++import cn.classfun.droidvm.lib.store.vm.VMStore;
++import cn.classfun.droidvm.lib.ui.IconItemAdapter;
++import cn.classfun.droidvm.ui.vm.edit.VMEditActivity;
++import cn.classfun.droidvm.ui.vm.edit.base.VMEditBaseTab;
++import cn.classfun.droidvm.ui.widgets.row.DropdownRowWidget;
++import cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget;
++
++public final class VMEditAdvancedTab extends VMEditBaseTab {
++    private static final String[] VA_LABELS = {"2 GiB", "3 GiB", "4 GiB"};
++    private SwitchRowWidget battery, tpm, secureBoot;
++    private DropdownRowWidget vaSlice;
++    private int sliceGiB = 2;
++
++    public VMEditAdvancedTab(VMEditActivity parent, View view) {
++        super(parent, view);
++    }
++
++    @Override public void initView() {
++        battery = view.findViewById(R.id.sw_host_battery);
++        tpm = view.findViewById(R.id.sw_tpm);
++        secureBoot = view.findViewById(R.id.sw_secureboot);
++        vaSlice = view.findViewById(R.id.dd_gpu_va_slice);
++    }
++
++    @Override public void initValue() {
++        battery.setChecked(true);
++        vaSlice.setAdapter(IconItemAdapter.create(parent, VA_LABELS, R.drawable.ic_memory));
++        vaSlice.setOnItemClickListener((p, v, position, id) -> sliceGiB = position + 2);
++        vaSlice.setText(VA_LABELS[0]);
++    }
++
++    private static boolean hasFlag(DataItem config, String flag) {
++        var extra = config.opt("extra_options", DataItem.newArray());
++        if (!extra.is(DataItem.Type.ARRAY)) return false;
++        for (var item : extra) {
++            if (flag.equals(item.getValue().asString())) return true;
++        }
++        return false;
++    }
++
++    @Override public void loadConfig(@NonNull VMConfig config) {
++        var boot = BootConfig.of(config);
++        boolean defaultBattery = "gunyah".equalsIgnoreCase(config.item.optString("hypervisor", ""))
++            && boot.isUefiVarsEnabled();
++        battery.setChecked(boot.item.optBoolean("battery", defaultBattery
++            || hasFlag(config.item, "--battery")));
++        tpm.setChecked(boot.item.optBoolean("tpm", hasFlag(config.item, "--tis-tpm")
++            || hasFlag(config.item, "--tpm-libtpms")));
++        secureBoot.setChecked(boot.item.optBoolean("secureboot", hasFlag(config.item, "--secureboot")));
++        sliceGiB = (int) Math.max(2, Math.min(4, config.item.optLong("gpu_va_slice_gib", 2)));
++        vaSlice.setText(VA_LABELS[sliceGiB - 2]);
++    }
++
++    @Override public boolean validateInput(@NonNull VMStore store) {
++        return true;
++    }
++
++    @Override public void saveConfig(@NonNull VMConfig config) {
++        var boot = BootConfig.of(config);
++        boot.item.set("battery", battery.isChecked());
++        boot.setTpm(tpm.isChecked());
++        boot.setSecureBoot(secureBoot.isChecked());
++        config.item.set("gpu_va_slice_gib", sliceGiB);
++    }
++}
+diff --git a/app/src/main/java/cn/classfun/droidvm/ui/vm/windows/DeploymentMedia.java b/app/src/main/java/cn/classfun/droidvm/ui/vm/windows/DeploymentMedia.java
+new file mode 100644
+index 0000000..ca6e76e
+--- /dev/null
++++ b/app/src/main/java/cn/classfun/droidvm/ui/vm/windows/DeploymentMedia.java
+@@ -0,0 +1,121 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++package cn.classfun.droidvm.ui.vm.windows;
++
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.time.LocalDateTime;
++import java.time.ZoneOffset;
++import java.time.format.DateTimeFormatter;
++
++final class DeploymentMedia {
++    private static final int SECTOR = 2048;
++    private static final int ROOT_SECTOR = 20;
++
++    private DeploymentMedia() {}
++
++    // Single-directory ISO9660 volume, with Windows-compatible 8.3 names.
++    static void write(Path path, String script, String partitions) throws IOException {
++        byte[] deploy = dosText(script);
++        byte[] layout = dosText(partitions);
++        int deploySector = ROOT_SECTOR + 1;
++        int layoutSector = deploySector + sectors(deploy.length);
++        int count = layoutSector + sectors(layout.length);
++        var iso = ByteBuffer.allocate(count * SECTOR);
++
++        iso.position(16 * SECTOR);
++        descriptor(iso, 1);
++        iso.position(16 * SECTOR + 8);
++        padded(iso, "DROIDVM", 32);
++        padded(iso, "DROIDVM_DEPLOY", 32);
++        iso.position(16 * SECTOR + 80);
++        both32(iso, count);
++        iso.position(16 * SECTOR + 120);
++        both16(iso, 1);
++        both16(iso, 1);
++        both16(iso, SECTOR);
++        both32(iso, 10);
++        iso.order(ByteOrder.LITTLE_ENDIAN).putInt(18).putInt(0);
++        iso.order(ByteOrder.BIG_ENDIAN).putInt(19).putInt(0);
++        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
++        entry(iso, ROOT_SECTOR, SECTOR, true, new byte[]{0}, now);
++        iso.position(16 * SECTOR + 190);
++        padded(iso, "", 623);
++        byte[] date = (now.format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss", java.util.Locale.ROOT)) + "00")
++            .getBytes(StandardCharsets.US_ASCII);
++        iso.put(date).put((byte) 0).put(date).put((byte) 0);
++        byte[] unspecified = ascii("0000000000000000");
++        iso.put(unspecified).put((byte) 0).put(unspecified).put((byte) 0);
++        iso.put((byte) 1);
++
++        iso.position(17 * SECTOR);
++        descriptor(iso, 255);
++        pathTable(iso, 18, ByteOrder.LITTLE_ENDIAN);
++        pathTable(iso, 19, ByteOrder.BIG_ENDIAN);
++        iso.position(ROOT_SECTOR * SECTOR);
++        entry(iso, ROOT_SECTOR, SECTOR, true, new byte[]{0}, now);
++        entry(iso, ROOT_SECTOR, SECTOR, true, new byte[]{1}, now);
++        entry(iso, deploySector, deploy.length, false, ascii("DEPLOY.CMD;1"), now);
++        entry(iso, layoutSector, layout.length, false, ascii("GPT.TXT;1"), now);
++        iso.position(deploySector * SECTOR);
++        iso.put(deploy);
++        iso.position(layoutSector * SECTOR);
++        iso.put(layout);
++        Files.write(path, iso.array());
++    }
++
++    private static void descriptor(ByteBuffer buffer, int type) {
++        buffer.put((byte) type).put(ascii("CD001")).put((byte) 1);
++    }
++
++    private static void pathTable(ByteBuffer buffer, int sector, ByteOrder order) {
++        buffer.position(sector * SECTOR);
++        buffer.order(order).put((byte) 1).put((byte) 0).putInt(ROOT_SECTOR)
++            .putShort((short) 1).putShort((short) 0);
++    }
++
++    private static void entry(ByteBuffer buffer, int sector, int size, boolean directory,
++                              byte[] name, LocalDateTime date) {
++        int padding = name.length % 2 == 0 ? 1 : 0;
++        buffer.put((byte) (33 + name.length + padding)).put((byte) 0);
++        both32(buffer, sector);
++        both32(buffer, size);
++        buffer.put((byte) (date.getYear() - 1900)).put((byte) date.getMonthValue())
++            .put((byte) date.getDayOfMonth()).put((byte) date.getHour()).put((byte) date.getMinute())
++            .put((byte) date.getSecond()).put((byte) 0);
++        buffer.put((byte) (directory ? 2 : 0)).putShort((short) 0);
++        both16(buffer, 1);
++        buffer.put((byte) name.length).put(name);
++        if (padding != 0) buffer.put((byte) 0);
++    }
++
++    private static void both16(ByteBuffer buffer, int value) {
++        buffer.order(ByteOrder.LITTLE_ENDIAN).putShort((short) value);
++        buffer.order(ByteOrder.BIG_ENDIAN).putShort((short) value);
++    }
++
++    private static void both32(ByteBuffer buffer, int value) {
++        buffer.order(ByteOrder.LITTLE_ENDIAN).putInt(value);
++        buffer.order(ByteOrder.BIG_ENDIAN).putInt(value);
++    }
++
++    private static void padded(ByteBuffer buffer, String value, int length) {
++        buffer.put(ascii(value));
++        for (int i = value.length(); i < length; i++) buffer.put((byte) ' ');
++    }
++
++    private static int sectors(int size) {
++        return (size + SECTOR - 1) / SECTOR;
++    }
++
++    private static byte[] dosText(String text) {
++        return ascii(text.replace("\r\n", "\n").replace("\n", "\r\n"));
++    }
++
++    private static byte[] ascii(String text) {
++        return text.getBytes(StandardCharsets.US_ASCII);
++    }
++}
+diff --git a/app/src/main/java/cn/classfun/droidvm/ui/vm/windows/WindowsVmActivity.java b/app/src/main/java/cn/classfun/droidvm/ui/vm/windows/WindowsVmActivity.java
+new file mode 100644
+index 0000000..505a1ed
+--- /dev/null
++++ b/app/src/main/java/cn/classfun/droidvm/ui/vm/windows/WindowsVmActivity.java
+@@ -0,0 +1,311 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++package cn.classfun.droidvm.ui.vm.windows;
++
++import android.content.Intent;
++import android.net.Uri;
++import android.os.Bundle;
++import android.provider.OpenableColumns;
++import android.view.View;
++import android.widget.Button;
++import android.widget.EditText;
++import android.widget.TextView;
++import android.widget.Toast;
++import androidx.activity.OnBackPressedCallback;
++import androidx.activity.result.contract.ActivityResultContracts;
++import androidx.appcompat.app.AppCompatActivity;
++import cn.classfun.droidvm.R;
++import cn.classfun.droidvm.lib.archive.TarReader;
++import cn.classfun.droidvm.lib.daemon.DaemonConnection;
++import cn.classfun.droidvm.lib.daemon.DiskOperationClient;
++import cn.classfun.droidvm.lib.store.base.DataItem;
++import cn.classfun.droidvm.lib.store.disk.DiskBus;
++import cn.classfun.droidvm.lib.store.vm.BootConfig;
++import cn.classfun.droidvm.lib.store.vm.ProtectedVM;
++import cn.classfun.droidvm.lib.store.vm.VMBackend;
++import cn.classfun.droidvm.lib.store.vm.VMConfig;
++import cn.classfun.droidvm.lib.store.vm.VMHypervisor;
++import cn.classfun.droidvm.lib.store.vm.VMStore;
++import cn.classfun.droidvm.ui.vm.info.VMInfoActivity;
++import cn.classfun.droidvm.ui.vm.pkg.imports.VMPkgImportActivity;
++import java.io.File;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.RandomAccessFile;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.util.Locale;
++import org.json.JSONObject;
++import org.tukaani.xz.XZInputStream;
++
++import static cn.classfun.droidvm.lib.utils.ThreadUtils.runOnPool;
++
++public final class WindowsVmActivity extends AppCompatActivity {
++    private static final String BUILTIN_WIN_PE = "windows-builder/winpe-arm64.iso";
++    private static final long SYSTEM_DISK_BYTES = 64L * 1024 * 1024 * 1024;
++    private Button choosePe;
++    private Button chooseIso;
++    private EditText imageIndex;
++    private Button chooseDrivers;
++    private Button create;
++    private Button importPackage;
++    private TextView status;
++    private Uri winPe;
++    private Uri installer;
++    private Uri drivers;
++    private boolean busy;
++    private boolean hasBuiltinWinPe;
++
++    @Override protected void onCreate(Bundle state) {
++        super.onCreate(state);
++        setContentView(R.layout.activity_windows_vm);
++        choosePe = findViewById(R.id.windows_choose_pe);
++        imageIndex = findViewById(R.id.windows_image_index);
++        chooseIso = findViewById(R.id.windows_choose_iso);
++        chooseDrivers = findViewById(R.id.windows_choose_drivers);
++        create = findViewById(R.id.windows_create);
++        importPackage = findViewById(R.id.windows_import_package);
++        importPackage.setOnClickListener(v -> startActivity(new Intent(this, VMPkgImportActivity.class)));
++        status = findViewById(R.id.windows_status);
++        try (var ignored = getAssets().open(BUILTIN_WIN_PE)) {
++            hasBuiltinWinPe = true;
++        } catch (IOException ignored) {
++            // Builds without the optional WinPE asset use the document picker.
++        }
++        if (hasBuiltinWinPe) {
++            choosePe.setVisibility(View.GONE);
++            ((TextView) findViewById(R.id.windows_help)).setText(R.string.windows_setup_builtin_help);
++        }
++        var pePicker = registerForActivityResult(new ActivityResultContracts.OpenDocument(),
++            uri -> select(uri, 0));
++        var isoPicker = registerForActivityResult(new ActivityResultContracts.OpenDocument(),
++            uri -> select(uri, 1));
++        var driverPicker = registerForActivityResult(new ActivityResultContracts.OpenDocument(),
++            uri -> select(uri, 2));
++        choosePe.setOnClickListener(v -> pePicker.launch(new String[]{"*/*"}));
++        chooseIso.setOnClickListener(v -> isoPicker.launch(new String[]{"*/*"}));
++        chooseDrivers.setOnClickListener(v -> driverPicker.launch(new String[]{"*/*"}));
++        create.setOnClickListener(v -> startCreation());
++        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
++            @Override public void handleOnBackPressed() {
++                if (!busy) finish();
++            }
++        });
++        if (state != null) {
++            winPe = state.getParcelable("win_pe", Uri.class);
++            installer = state.getParcelable("installer", Uri.class);
++            drivers = state.getParcelable("drivers", Uri.class);
++        }
++        updateButtons();
++    }
++
++    @Override protected void onSaveInstanceState(Bundle state) {
++        state.putParcelable("win_pe", winPe);
++        state.putParcelable("installer", installer);
++        state.putParcelable("drivers", drivers);
++        super.onSaveInstanceState(state);
++    }
++
++    private String displayName(Uri uri) {
++        try (var cursor = getContentResolver().query(uri,
++            new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
++            return cursor != null && cursor.moveToFirst() ? cursor.getString(0) : "";
++        }
++    }
++
++    private void select(Uri uri, int slot) {
++        if (uri == null) return;
++        try {
++            var name = displayName(uri);
++            if (name == null || !name.toLowerCase(Locale.ROOT).endsWith(".iso")) {
++                Toast.makeText(this, R.string.windows_iso_required, Toast.LENGTH_LONG).show();
++                return;
++            }
++            if (slot == 0) winPe = uri;
++            else if (slot == 1) installer = uri;
++            else drivers = uri;
++            status.setText("");
++            updateButtons();
++        } catch (RuntimeException e) {
++            status.setText(getString(R.string.windows_create_failed, e.getLocalizedMessage()));
++        }
++    }
++
++    private void updateButtons() {
++        choosePe.setEnabled(!busy);
++        chooseIso.setEnabled(!busy);
++        imageIndex.setEnabled(!busy);
++        chooseDrivers.setEnabled(!busy);
++        create.setEnabled(!busy && (hasBuiltinWinPe || winPe != null) && installer != null);
++        importPackage.setEnabled(!busy);
++        if (winPe != null) choosePe.setText(displayName(winPe));
++        if (installer != null) chooseIso.setText(displayName(installer));
++        if (drivers != null) chooseDrivers.setText(displayName(drivers));
++    }
++
++    private File copyIso(Uri uri, File folder, String name) throws IOException {
++        return copyIso(getContentResolver().openInputStream(uri), folder, name);
++    }
++
++    private File copyIso(InputStream stream, File folder, String name) throws IOException {
++        var file = new File(folder, name);
++        try (var input = stream) {
++            if (input == null) throw new IOException(getString(R.string.windows_iso_required));
++            if (Files.copy(input, file.toPath()) == 0) throw new IOException(getString(R.string.windows_iso_required));
++            return file;
++        } catch (IOException | RuntimeException e) {
++            Files.deleteIfExists(file.toPath());
++            throw e;
++        }
++    }
++
++    private void copyFirmwareVariables(File destination) throws Exception {
++        var asset = "prebuilts/prebuilt-arm64-v8a.tar.xz";
++        try (var raw = getAssets().open(asset);
++             var archive = new TarReader(new XZInputStream(raw))) {
++            archive.forEach((path, mode, size, content) -> {
++                if (path.equals("usr/share/droidvm/edk2-gunyah.vars.fd")
++                    || path.equals("./usr/share/droidvm/edk2-gunyah.vars.fd")) {
++                    Files.copy(content, destination.toPath());
++                }
++            });
++        }
++        if (destination.length() == 0) throw new IOException(getString(R.string.windows_vars_missing));
++    }
++
++    private void startCreation() {
++        if (busy || (!hasBuiltinWinPe && winPe == null) || installer == null) return;
++        final int edition;
++        try {
++            edition = Integer.parseInt(imageIndex.getText().toString().trim());
++            if (edition < 1) throw new NumberFormatException();
++        } catch (NumberFormatException e) {
++            imageIndex.setError(getString(R.string.windows_invalid_index));
++            return;
++        }
++        busy = true;
++        updateButtons();
++        status.setText(R.string.windows_creating);
++        var peUri = winPe;
++        var installUri = installer;
++        var driverUri = drivers;
++        runOnPool(() -> {
++            try {
++                var config = prepareVm(peUri, installUri, driverUri, edition);
++                runOnUiThread(() -> {
++                    if (isDestroyed() || isFinishing()) return;
++                    startActivity(new Intent(this, VMInfoActivity.class)
++                        .putExtra("target_id", config.getId().toString())
++                        .putExtra(VMInfoActivity.EXTRA_START_ONCE, true));
++                    finish();
++                });
++            } catch (Exception e) {
++                runOnUiThread(() -> {
++                    busy = false;
++                    if (isDestroyed() || isFinishing()) return;
++                    updateButtons();
++                    status.setText(getString(R.string.windows_create_failed, e.getLocalizedMessage()));
++                });
++            }
++        });
++    }
++
++    private VMConfig prepareVm(Uri peUri, Uri installUri, Uri driverUri, int edition) throws Exception {
++        if (!VMHypervisor.GUNYAH.isSupported()) throw new IOException(getString(R.string.windows_requires_gunyah));
++        var operations = new DiskOperationClient(r -> DaemonConnection.getInstance().request(r));
++        if (!operations.actions().contains("create"))
++            throw new IOException(getString(R.string.disk_operation_native_unsupported));
++        var config = VMConfig.createWithCustomizeDefaults(this);
++        config.setName("Windows 11 ARM64");
++        config.item.set("backend", VMBackend.CROSVM);
++        config.item.set("hypervisor", VMHypervisor.GUNYAH);
++        config.item.set("protected_vm", ProtectedVM.defaultFor(VMBackend.CROSVM, VMHypervisor.GUNYAH));
++        config.item.set("cpu_count", 4);
++        config.item.set("memory_mb", 4096);
++        var boot = BootConfig.of(config);
++        boot.setProtocol(BootConfig.Protocol.UEFI);
++        boot.setTpm(true);
++        boot.setSecureBoot(true);
++        boot.item.set("battery", true);
++
++        var root = getExternalFilesDir("windows");
++        if (root == null) throw new IOException(getString(R.string.windows_storage_unavailable));
++        var folder = new File(root, config.getId().toString());
++        Files.createDirectory(folder.toPath());
++        var vars = new File(folder, "uefi-vars.fd");
++        var buildMedia = new File(folder, "deploy.iso");
++        File pe = null;
++        File iso = null;
++        File driverIso = null;
++        boolean submitted = false;
++        try {
++            copyFirmwareVariables(vars);
++            boot.setUefiVars(vars.getAbsolutePath());
++            pe = hasBuiltinWinPe
++                ? copyIso(getAssets().open(BUILTIN_WIN_PE), folder, "winpe.iso")
++                : copyIso(peUri, folder, "winpe.iso");
++            iso = copyIso(installUri, folder, "install.iso");
++            if (driverUri != null) driverIso = copyIso(driverUri, folder, "drivers.iso");
++            String driverLabel = driverIso == null ? "" : driverVolumeLabel(driverIso);
++            String script = assetText("deploy.cmd").replace("@IMAGE_INDEX@", Integer.toString(edition))
++                .replace("@DRIVER_VOLUME@", driverLabel);
++            DeploymentMedia.write(buildMedia.toPath(), script, assetText("gpt.txt"));
++            var request = new JSONObject().put("action", "create").put("folder", folder.getAbsolutePath())
++                .put("name", "Windows.qcow2").put("format", "qcow2").put("size", SYSTEM_DISK_BYTES);
++            submitted = true;
++            var result = operations.await(operations.start(request));
++            if (!result.succeeded()) throw new IOException(result.message);
++            var disks = DataItem.newArray();
++            disks.append(disk(new File(folder, "Windows.qcow2"), DiskBus.VIRTIO));
++            disks.append(disk(pe, DiskBus.CDROM));
++            disks.append(disk(iso, DiskBus.CDROM));
++            if (driverIso != null) disks.append(disk(driverIso, DiskBus.CDROM));
++            disks.append(disk(buildMedia, DiskBus.CDROM));
++            config.item.set("disks", disks);
++            VMStore.createPersisted(this, config);
++            return config;
++        } finally {
++            // A lost response can hide an admitted disk task or a committed VM.
++            if (!submitted) {
++                if (driverIso != null) Files.deleteIfExists(driverIso.toPath());
++                if (iso != null) Files.deleteIfExists(iso.toPath());
++                if (pe != null) Files.deleteIfExists(pe.toPath());
++                Files.deleteIfExists(buildMedia.toPath());
++                Files.deleteIfExists(vars.toPath());
++                Files.deleteIfExists(folder.toPath());
++            }
++        }
++    }
++
++    private String driverVolumeLabel(File image) throws IOException {
++        byte[] descriptor = new byte[2048];
++        try (var iso = new RandomAccessFile(image, "r")) {
++            iso.seek(16L * descriptor.length);
++            while (iso.length() - iso.getFilePointer() >= descriptor.length) {
++                iso.readFully(descriptor);
++                if (!new String(descriptor, 1, 5, StandardCharsets.US_ASCII).equals("CD001")) break;
++                int type = descriptor[0] & 0xff;
++                if (type == 255) break;
++                if (type != 1) continue;
++                String label = new String(descriptor, 40, 32, StandardCharsets.US_ASCII).trim();
++                // The label is passed to a batch script; accept only plain ISO identifier characters.
++                if (label.matches("[A-Za-z0-9][A-Za-z0-9 _.\\-]{0,31}")) return label;
++                break;
++            }
++        }
++        throw new IOException(getString(R.string.windows_driver_label_required));
++    }
++
++    private String assetText(String name) throws IOException {
++        try (var input = getAssets().open("windows-builder/" + name)) {
++            return new String(input.readAllBytes(), java.nio.charset.StandardCharsets.US_ASCII);
++        }
++    }
++
++    private static DataItem disk(File file, DiskBus bus) {
++        var item = DataItem.newObject();
++        item.set("path", file.getAbsolutePath());
++        item.set("bus", bus);
++        item.set("readonly", bus == DiskBus.CDROM);
++        return item;
++    }
++}
+diff --git a/app/src/main/res/layout/activity_windows_vm.xml b/app/src/main/res/layout/activity_windows_vm.xml
+new file mode 100644
+index 0000000..f5948fb
+--- /dev/null
++++ b/app/src/main/res/layout/activity_windows_vm.xml
+@@ -0,0 +1,40 @@
++<?xml version="1.0" encoding="utf-8"?>
++<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
++    android:layout_width="match_parent" android:layout_height="match_parent"
++    android:fitsSystemWindows="true">
++    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
++        android:orientation="vertical" android:padding="24dp">
++        <com.google.android.material.appbar.MaterialToolbar
++            android:id="@+id/windows_back"
++            android:layout_width="match_parent" android:layout_height="wrap_content"
++            android:minHeight="?attr/actionBarSize"
++            android:title="@string/vm_create_windows" />
++        <TextView android:id="@+id/windows_help"
++            android:layout_width="match_parent" android:layout_height="wrap_content"
++            android:text="@string/windows_setup_help"
++            android:textAppearance="?attr/textAppearanceBodyLarge" />
++        <Button android:id="@+id/windows_choose_pe"
++            android:layout_width="match_parent" android:layout_height="wrap_content"
++            android:layout_marginTop="16dp" android:text="@string/windows_choose_pe" />
++        <Button android:id="@+id/windows_choose_iso"
++            android:layout_width="match_parent" android:layout_height="wrap_content"
++            android:layout_marginTop="16dp" android:text="@string/windows_choose_iso" />
++        <Button android:id="@+id/windows_choose_drivers"
++            android:layout_width="match_parent" android:layout_height="wrap_content"
++            android:text="@string/windows_choose_drivers" />
++        <EditText android:id="@+id/windows_image_index"
++            android:layout_width="match_parent" android:layout_height="wrap_content"
++            android:inputType="number" android:hint="@string/windows_index_hint" android:text="1" />
++        <Button android:id="@+id/windows_create"
++            android:layout_width="match_parent" android:layout_height="wrap_content"
++            android:layout_marginTop="12dp" android:enabled="false"
++            android:text="@string/windows_create_install_vm" />
++        <Button android:id="@+id/windows_import_package"
++            style="?attr/materialButtonOutlinedStyle"
++            android:layout_width="match_parent" android:layout_height="wrap_content"
++            android:text="@string/vm_create_import" />
++        <TextView android:id="@+id/windows_status" android:accessibilityLiveRegion="polite"
++            android:layout_width="match_parent" android:layout_height="wrap_content"
++            android:layout_marginTop="12dp" />
++    </LinearLayout>
++</ScrollView>
+diff --git a/app/src/main/res/layout/partial_vm_edit_advanced.xml b/app/src/main/res/layout/partial_vm_edit_advanced.xml
+new file mode 100644
+index 0000000..b0ba07d
+--- /dev/null
++++ b/app/src/main/res/layout/partial_vm_edit_advanced.xml
+@@ -0,0 +1,38 @@
++<?xml version="1.0" encoding="utf-8"?>
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    android:layout_width="match_parent"
++    android:layout_height="wrap_content"
++    android:orientation="vertical">
++
++    <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
++        android:id="@+id/sw_host_battery"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:icon="@drawable/ic_power"
++        android:text="@string/edit_vm_host_battery" />
++
++
++    <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
++        android:id="@+id/sw_secureboot"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:icon="@drawable/ic_uefi_nocolor"
++        android:text="@string/edit_vm_secureboot"
++        android:subtitle="@string/edit_vm_secureboot_subtitle" />
++
++    <cn.classfun.droidvm.ui.widgets.row.SwitchRowWidget
++        android:id="@+id/sw_tpm"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:icon="@drawable/ic_uefi_nocolor"
++        android:text="@string/edit_vm_tpm"
++        android:subtitle="@string/edit_vm_tpm_subtitle" />
++
++    <cn.classfun.droidvm.ui.widgets.row.DropdownRowWidget
++        android:id="@+id/dd_gpu_va_slice"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:hint="@string/edit_vm_gpu_va_slice"
++        android:icon="@drawable/ic_memory" />
++
++</LinearLayout>
