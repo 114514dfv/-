@@ -13,6 +13,14 @@
 
 [源码基线与授权说明](droidvm/README.md) · [补丁目录](droidvm/patches) · [EDID 编译脚本](droidvm/build-crosvm-edid.sh)
 
+## GPU 单屏启动与显示接管
+
+在 Gunyah 伪非保护模式下，启动 shim 接收 GPU BAR2 帧缓冲，EDK2 用它提供 UEFI 启动画面，并在绑定 GOP 后开启 VirtIO GPU 的 PCI 内存解码，供 Windows 显卡驱动接管。
+
+已在 Windows ARM64 虚拟机上冷启动验证。关闭独立 FB 后，Windows 只枚举到一块 `CrosvmDisplay`，VirtIO GPU 正常启动，Code 43 消失。WinGPU 读到的启动显示宽度为 2376，扫描输出数为 1。
+
+crosvm 和 EDK2 需配套使用。源码、基线要求和 WSL 构建说明见 [GPU 启动显示目录](gpu-boot-handoff/README.md)，也可直接查看 [并行编译脚本](gpu-boot-handoff/build-droidvm-bar2.sh)。
+
 ## 双 UVC 摄像头改动说明
 
 一个 VM 里可以出现两台模拟 USB 摄像头（UVC 1.1 / MJPEG），彼此独立：各自一个采集线程、
