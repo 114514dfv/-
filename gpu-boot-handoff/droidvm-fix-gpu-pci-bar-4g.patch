@@ -1,0 +1,12 @@
+--- a/vm/crosvm_command.cpp
++++ b/vm/crosvm_command.cpp
+@@ -393,7 +393,8 @@
+             arg += ",displays=[[mode=windowed[" + decimal(integer(screen, "width", 1280)) + "," + decimal(integer(screen, "height", 720)) + "]";
+             arg += ",refresh-rate=" + decimal(integer(screen, "refresh_rate", 120));
+             arg += ",dpi=[" + decimal(integer(screen, "dpi_h", 160)) + "," + decimal(integer(screen, "dpi_v", 160)) + "]]]";
+-            const auto bar = decimal(integer(item, "gpu_pci_bar_size", 0x100000000LL));
++            // Keep the GPU PCI aperture at 4 GiB for both new and saved VM profiles.
++            const auto bar = decimal(0x100000000LL);
+             if (gfxstream) {
+                 arg += ",vulkan=true,gles=true";
+                 arg += ",pci-bar-size=" + bar;

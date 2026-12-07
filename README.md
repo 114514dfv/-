@@ -19,6 +19,10 @@
 
 已在 Windows ARM64 虚拟机上冷启动验证。关闭独立 FB 后，Windows 只枚举到一块 `CrosvmDisplay`，VirtIO GPU 正常启动，Code 43 消失。WinGPU 读到的启动显示宽度为 2376，扫描输出数为 1。
 
+2026-12-07 在 VM 2 复测时，启用「GPU 启动帧缓冲」，crosvm 以 `pci-bar-size=4294967296` 启动。EDK2 串口确认 PCI 内存解码开启成功，BAR2 为 4 GiB。Windows Boot Manager 正常加载，手机画面从 UEFI 显示到 Windows 登录页，crosvm 也记录到 DRM/KGSL 扫描输出接管。
+
+[固定 GPU PCI BAR 为 4 GiB 的 daemon 补丁](gpu-boot-handoff/droidvm-fix-gpu-pci-bar-4g.patch)会在现有传递 `pci-bar-size` 的 GPU 模式下统一传入 4 GiB。上面的实机验证使用已有的 4 GiB 配置，daemon 补丁本身仍待构建和部署验证。
+
 crosvm 和 EDK2 需配套使用。源码、基线要求和 WSL 构建说明见 [GPU 启动显示目录](gpu-boot-handoff/README.md)，也可直接查看 [并行编译脚本](gpu-boot-handoff/build-droidvm-bar2.sh)。
 
 ## 双 UVC 摄像头改动说明
